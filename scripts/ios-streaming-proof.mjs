@@ -493,6 +493,21 @@ async function pairThroughOnboarding(setupCode) {
   let typedCode = false;
   let applyTaps = 0;
   let codeRetypes = 0;
+  // r15: HID refused every tap on the (empty, enabled) code field with "The
+  // input was refused. No input was sent." -- a new error class that matched
+  // neither staleTree nor occludedTap and killed the run. Recover by dismissing
+  // the keyboard and re-reading, but cap consecutive refusals: the code-field
+  // branch `continue`s before the deadline check, so without a cap a persistent
+  // refusal would loop forever.
+  let refusedTaps = 0;
+  const refusedInput = (error) =>
+    /input was refused|No input was sent/i.test(String(error?.message ?? error));
+  const recoverFromRefusal = (key) => {
+    refusedTaps += 1;
+    note(`tap on ${key} refused by HID (streak ${refusedTaps}); dismissing keyboard and re-reading`);
+    run(axe, ["key", "40", "--udid", sim], { allowFailure: true });
+    lastTap.delete(key);
+  };
 
   const codeFieldMatch = (node) => (node.AXLabel ?? "").includes("Enter setup code");
   const readCodeValue = () => {
@@ -555,11 +570,17 @@ async function pairThroughOnboarding(setupCode) {
     try {
       const target = tapNode(node, label);
       note(`tapped ${key} (${target})`);
+      refusedTaps = 0;
       return true;
     } catch (error) {
       if (staleTree(error)) {
         note(`tap on ${key} raced a screen change; re-reading`);
         lastTap.delete(key);
+        return false;
+      }
+      if (refusedInput(error)) {
+        if (refusedTaps >= 12) throw error;
+        recoverFromRefusal(key);
         return false;
       }
       if (!occludedTap(error)) throw error;
@@ -721,9 +742,16 @@ async function pairThroughOnboarding(setupCode) {
         note(`setup code field found (entry attempt ${codeRetypes})`);
         try {
           tapNode(codeField, codeField.AXLabel);
+          refusedTaps = 0;
         } catch (error) {
           if (staleTree(error)) {
             note("code field vanished before tap; re-reading");
+            await delay(1_000);
+            continue;
+          }
+          if (refusedInput(error)) {
+            if (refusedTaps >= 12) throw error;
+            recoverFromRefusal("code field");
             await delay(1_000);
             continue;
           }
