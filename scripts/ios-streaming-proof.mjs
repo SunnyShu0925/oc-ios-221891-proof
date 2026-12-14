@@ -512,6 +512,21 @@ async function pairThroughOnboarding(makeSetupCode) {
   let refusedTaps = 0;
   const refusedInput = (error) =>
     /input was refused|No input was sent/i.test(String(error?.message ?? error));
+  // r17: a tap on the (enabled) Apply button died as "Input stopped. Some input
+  // may have been sent; it was not repeated." That is neither a stale read nor a
+  // refusal: AXe interrupted the HID event and deliberately withheld the retry,
+  // so axeInput's internal loop only burns time. Re-read the screen and let the
+  // state machine decide whether the tap landed (screen advanced) or not.
+  let inputStops = 0;
+  const stoppedInput = (error) =>
+    /Input stopped|Some input may have been sent|it was not repeated/i.test(
+      String(error?.message ?? error),
+    );
+  const recoverFromStop = (key) => {
+    inputStops += 1;
+    note(`tap on ${key} interrupted by HID (Input stopped, streak ${inputStops}); re-reading`);
+    lastTap.delete(key);
+  };
   const recoverFromRefusal = (key) => {
     refusedTaps += 1;
     note(`tap on ${key} refused by HID (streak ${refusedTaps}); dismissing keyboard and re-reading`);
@@ -581,6 +596,7 @@ async function pairThroughOnboarding(makeSetupCode) {
       const target = tapNode(node, label);
       note(`tapped ${key} (${target})`);
       refusedTaps = 0;
+      inputStops = 0;
       return true;
     } catch (error) {
       if (staleTree(error)) {
@@ -591,6 +607,11 @@ async function pairThroughOnboarding(makeSetupCode) {
       if (refusedInput(error)) {
         if (refusedTaps >= 12) throw error;
         recoverFromRefusal(key);
+        return false;
+      }
+      if (stoppedInput(error)) {
+        if (inputStops >= 12) throw error;
+        recoverFromStop(key);
         return false;
       }
       if (!occludedTap(error)) throw error;
@@ -763,6 +784,12 @@ async function pairThroughOnboarding(makeSetupCode) {
           if (refusedInput(error)) {
             if (refusedTaps >= 12) throw error;
             recoverFromRefusal("code field");
+            await delay(1_000);
+            continue;
+          }
+          if (stoppedInput(error)) {
+            if (inputStops >= 12) throw error;
+            recoverFromStop("code field");
             await delay(1_000);
             continue;
           }
