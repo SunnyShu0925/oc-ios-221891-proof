@@ -112,18 +112,19 @@ jobs:
           rustup toolchain install "$watch_toolchain" --profile minimal --component rust-src
           rustup run "$watch_toolchain" rustc --version | tee "$RUNNER_TEMP/report/watch-rustc.txt"
 
-      - name: Apply Xcode 26 compile shim
+      - name: Apply Xcode 26 compile shims
         working-directory: openclaw
         run: |
           set -euo pipefail
-          # ChatMarkdownInlineFonts has `private lazy` members (upstream 5f29f422a91,
+          python3 - <<'PY' | tee "$RUNNER_TEMP/report/shim.txt"
+          import pathlib, re, sys
+
+          # Shim 1: ChatMarkdownInlineFonts has `private lazy` members (upstream 5f29f422a91,
           # predating the PR under proof). On Xcode 26.x that demotes the synthesized
           # memberwise initializer to `private`, so its two call sites fail to compile.
           # Upstream iOS CI runs on the self-hosted `xcode-27` label, so this file was
           # never built on 26.x. Adding the explicit initializer restores the exact
           # assignments the synthesized one performed. No rendering logic is touched.
-          python3 - <<'PY' | tee "$RUNNER_TEMP/report/shim.txt"
-          import pathlib, sys
           path = pathlib.Path("apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift")
           src = path.read_text()
           anchor = "    let ink: Color?\n\n    #if os(iOS)\n    private lazy var strong"
@@ -144,15 +145,58 @@ jobs:
               "    private lazy var strong"
           )
           if "init(base: Font, size: CGFloat, relativeTo: Font.TextStyle, isHeading: Bool, ink: Color?)" in src:
-              print("shim already present")
-              sys.exit(0)
-          if anchor not in src:
-              print("::error::shim anchor not found in ChatMarkdownRenderer.swift")
+              print("shim 1 already present")
+          elif anchor not in src:
+              print("::error::shim 1 anchor not found in ChatMarkdownRenderer.swift")
               sys.exit(1)
-          path.write_text(src.replace(anchor, shim, 1))
-          print("shim applied to ChatMarkdownRenderer.swift")
+          else:
+              path.write_text(src.replace(anchor, shim, 1))
+              print("shim 1 applied to ChatMarkdownRenderer.swift")
+
+          # Shim 2: `axisBehavior` and `visibilityPriority` are iOS 27 SDK toolbar
+          # modifiers. They only run behind `#available(iOS 27.1, *)` guards, so on the
+          # iOS 26 simulator their branch is dead code either way. Dropping the
+          # modifiers keeps every reachable code path byte-identical while letting the
+          # Xcode 26 hosted runner compile the app chrome. Transcript rendering, which
+          # is what this proof demonstrates, is untouched.
+          dropped = [
+              "apps/ios/Sources/Design/ChatProTab.swift",
+              "apps/ios/Sources/Design/OpenClawProComponents.swift",
+          ]
+          modifier_pattern = re.compile(r"\s*\.(?:axisBehavior|visibilityPriority)\([^\n]*?\)")
+          for name in dropped:
+              target = pathlib.Path(name)
+              text = target.read_text()
+              pruned, count = modifier_pattern.subn("", text)
+              if count:
+                  target.write_text(pruned)
+                  print(f"shim 2: removed {count} iOS 27 toolbar modifier(s) from {name}")
+              else:
+                  print(f"shim 2: no iOS 27 toolbar modifiers left in {name}")
+
+          # Shim 3: `\.toolbarVerticalEdge` is an iOS 27 environment key used by two
+          # view modifiers that are themselves gated behind `@available(iOS 27.1, *)`.
+          # Their bodies still have to typecheck against the iOS 26 SDK, where the key
+          # does not exist. Substituting a nil-valued stub keeps the modifiers
+          # unreachable, exactly as they already are on iOS 26.
+          env_source = "apps/ios/Sources/Design/OpenClawProComponents.swift"
+          env_target = pathlib.Path(env_source)
+          env_text = env_target.read_text()
+          env_pattern = re.compile(r"    @Environment\(\\\.toolbarVerticalEdge\) private var verticalEdge")
+          env_pruned, env_count = env_pattern.subn("    private var verticalEdge: Edge? { nil }", env_text)
+          if env_count:
+              env_target.write_text(env_pruned)
+              print(f"shim 3: stubbed {env_count} toolbarVerticalEdge environment key(s) in {env_source}")
+          else:
+              print(f"shim 3: no toolbarVerticalEdge environment key left in {env_source}")
           PY
-          git -C . diff --stat -- apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift | tee -a "$RUNNER_TEMP/report/shim.txt"
+          git -C . diff --stat -- apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift \
+            apps/ios/Sources/Design/ChatProTab.swift \
+            apps/ios/Sources/Design/OpenClawProComponents.swift | tee -a "$RUNNER_TEMP/report/shim.txt"
+          echo "--- full shim diff ---" | tee -a "$RUNNER_TEMP/report/shim.txt"
+          git -C . diff -- apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift \
+            apps/ios/Sources/Design/ChatProTab.swift \
+            apps/ios/Sources/Design/OpenClawProComponents.swift | tee -a "$RUNNER_TEMP/report/shim.txt"
 
       - name: Generate Xcode project
         working-directory: openclaw
