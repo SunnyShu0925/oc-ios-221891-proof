@@ -481,13 +481,31 @@ async function pairThroughOnboarding(setupCode) {
   let sawWizard = false;
   let connectedStreak = 0;
 
+  // A matched element can still be covered (wizard over the tab shell, software
+  // keyboard over a bottom button). AXe then refuses the tap; instead of dying,
+  // dismiss the keyboard, scroll, and let the state machine re-read and retry.
+  const occludedTap = (error) =>
+    /Nothing accessible|tap point|Scroll the element into view/i.test(String(error?.message ?? error));
+  const recoverFromOcclusion = (key) => {
+    note(`tap on ${key} blocked by an overlay; dismissing keyboard and scrolling`);
+    run(axe, ["key", "40", "--udid", sim], { allowFailure: true });
+    run(axe, ["gesture", "scroll-up", "--udid", sim], { allowFailure: true });
+    lastTap.delete(key);
+  };
+
   const tapOnce = (key, label, node) => {
     const previous = lastTap.get(key) ?? 0;
     if (Date.now() - previous < 4_000) return false;
     lastTap.set(key, Date.now());
-    const target = tapNode(node, label);
-    note(`tapped ${key} (${target})`);
-    return true;
+    try {
+      const target = tapNode(node, label);
+      note(`tapped ${key} (${target})`);
+      return true;
+    } catch (error) {
+      if (!occludedTap(error)) throw error;
+      recoverFromOcclusion(key);
+      return false;
+    }
   };
 
   for (;;) {
@@ -565,17 +583,37 @@ async function pairThroughOnboarding(setupCode) {
     }
 
     // After Apply the wizard pushes the connect step with the setup link staged;
-    // its primary action is a plain "Connect". While that attempt runs the same
-    // button reads "Connecting…", so only the idle label is tappable here.
-    if (hasLabel("Connecting…") || hasLabel("Retry Connection")) {
-      await delay(1_500);
-      continue;
-    }
-    const connectButton = nodes.find(labelMatch("Connect"));
-    if (connectButton) {
-      if (tapOnce("Connect", "Connect", connectButton)) await delay(2_000);
-      else await delay(1_200);
-      continue;
+    // its primary action is a plain "Connect". But the disconnected chat shell
+    // UNDER the wizard also carries a "Connect" button: on earlier wizard steps
+    // that covered element matches first and AXe refuses the tap ("Nothing
+    // accessible is at the matched element's tap point" -- killed r11). Only
+    // target Connect on the connect step itself, recognised by its section
+    // header / escape hatch, or by Connect being the sole wizard control left.
+    const otherWizardControl =
+      Boolean(codeField) ||
+      hasLabel("Continue") ||
+      hasLabel("Apply") ||
+      hasLabel("Go to Chat") ||
+      hasLabel("Connect Manually") ||
+      hasLabel("Scan QR") ||
+      hasLabel("Connect Gateway");
+    const onConnectStep =
+      hasLabel("Setup Link") || hasLabel("Use Manual Setup") || !otherWizardControl;
+    if (onConnectStep) {
+      // While the attempt runs the same button reads "Connecting…", so only the
+      // idle label is tappable here.
+      if (hasLabel("Connecting…") || hasLabel("Retry Connection")) {
+        await delay(1_500);
+        continue;
+      }
+      // The wizard is presented over the shell, so when both Connect buttons
+      // are in the tree the LAST match is the topmost (wizard) one.
+      const connectButton = nodes.filter(labelMatch("Connect")).pop();
+      if (connectButton) {
+        if (tapOnce("Connect", "Connect", connectButton)) await delay(2_000);
+        else await delay(1_200);
+        continue;
+      }
     }
 
     const apply = nodes.find(labelMatch("Apply"));
@@ -587,9 +625,16 @@ async function pairThroughOnboarding(setupCode) {
 
     if (codeField) {
       if (!typedCode) {
-        typedCode = true;
         note("setup code field found");
-        tapNode(codeField, codeField.AXLabel);
+        try {
+          tapNode(codeField, codeField.AXLabel);
+        } catch (error) {
+          if (!occludedTap(error)) throw error;
+          recoverFromOcclusion("code field");
+          await delay(1_000);
+          continue;
+        }
+        typedCode = true;
         await delay(800);
         axeType(setupCode);
         await delay(800);
