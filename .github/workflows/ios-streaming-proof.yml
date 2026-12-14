@@ -206,6 +206,10 @@ jobs:
           # Their bodies still have to typecheck against the iOS 26 SDK, where the key
           # does not exist. Substituting a nil-valued stored property keeps the
           # modifiers unreachable, exactly as they already are on iOS 26.
+          # The stub property also demotes the synthesized memberwise initializer
+          # to `private` on this toolchain, so restore the exact initializer
+          # signatures the two call sites use (assignments identical to the
+          # synthesized ones; verticalEdge keeps its implicit nil default).
           env_source = "apps/ios/Sources/Design/OpenClawProComponents.swift"
           env_target = pathlib.Path(env_source)
           env_text = env_target.read_text()
@@ -213,8 +217,25 @@ jobs:
           env_stub = "    private var verticalEdge: Edge?"
           env_pruned, env_count = env_pattern.subn(env_stub, env_text)
           if env_count:
+              glyph_anchor = "    private var verticalEdge: Edge?\n\n    func body"
+              hit_anchor = "    let preservesIntrinsicWidth: Bool\n\n    func body"
+              if glyph_anchor not in env_pruned or hit_anchor not in env_pruned:
+                  print("::error::shim 3 init anchors not found in OpenClawProComponents.swift")
+                  sys.exit(1)
+              env_pruned = env_pruned.replace(
+                  glyph_anchor,
+                  "    private var verticalEdge: Edge?\n\n    init() {}\n\n    func body",
+                  1)
+              env_pruned = env_pruned.replace(
+                  hit_anchor,
+                  "    let preservesIntrinsicWidth: Bool\n\n"
+                  "    init(preservesIntrinsicWidth: Bool) {\n"
+                  "        self.preservesIntrinsicWidth = preservesIntrinsicWidth\n"
+                  "    }\n\n"
+                  "    func body",
+                  1)
               env_target.write_text(env_pruned)
-              print(f"shim 3: stubbed {env_count} toolbarVerticalEdge environment key(s) in {env_source}")
+              print(f"shim 3: stubbed {env_count} toolbarVerticalEdge environment key(s) and restored explicit initializers in {env_source}")
           else:
               print(f"shim 3: no toolbarVerticalEdge environment key left in {env_source}")
 
