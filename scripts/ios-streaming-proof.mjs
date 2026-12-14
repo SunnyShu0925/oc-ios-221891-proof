@@ -486,6 +486,12 @@ async function pairThroughOnboarding(setupCode) {
   // dismiss the keyboard, scroll, and let the state machine re-read and retry.
   const occludedTap = (error) =>
     /Nothing accessible|tap point|Scroll the element into view/i.test(String(error?.message ?? error));
+  // describe-ui and the tap are two separate commands: the screen can advance
+  // between them (wizard auto-transition, a late HID event), so the matched
+  // label may simply be gone. That is a stale read, not a dead end -- re-read
+  // and let the state machine pick the branch for the screen that is actually up.
+  const staleTree = (error) =>
+    /No accessibility element matched|expected screen/i.test(String(error?.message ?? error));
   const recoverFromOcclusion = (key) => {
     note(`tap on ${key} blocked by an overlay; dismissing keyboard and scrolling`);
     run(axe, ["key", "40", "--udid", sim], { allowFailure: true });
@@ -502,6 +508,11 @@ async function pairThroughOnboarding(setupCode) {
       note(`tapped ${key} (${target})`);
       return true;
     } catch (error) {
+      if (staleTree(error)) {
+        note(`tap on ${key} raced a screen change; re-reading`);
+        lastTap.delete(key);
+        return false;
+      }
       if (!occludedTap(error)) throw error;
       recoverFromOcclusion(key);
       return false;
@@ -629,6 +640,11 @@ async function pairThroughOnboarding(setupCode) {
         try {
           tapNode(codeField, codeField.AXLabel);
         } catch (error) {
+          if (staleTree(error)) {
+            note("code field vanished before tap; re-reading");
+            await delay(1_000);
+            continue;
+          }
           if (!occludedTap(error)) throw error;
           recoverFromOcclusion("code field");
           await delay(1_000);
