@@ -1,0 +1,149 @@
+name: probe-ios-build
+
+# Low-cost feasibility probe for the iOS streaming-fade proof.
+# Answers one question: can a GitHub-hosted macOS runner generate the Xcode
+# project and build the OpenClaw app for the iOS Simulator at an exact SHA?
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: "Exact 40-char commit SHA of the openclaw candidate to build"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Validate SHA
+        run: |
+          set -euo pipefail
+          if [[ ! "${{ inputs.target_sha }}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::target_sha must be a lowercase 40-character commit SHA"
+            exit 2
+          fi
+
+      - name: Checkout candidate at exact SHA
+        uses: actions/checkout@v4
+        with:
+          repository: SunnyShu0925/openclaw
+          ref: ${{ inputs.target_sha }}
+          path: openclaw
+          fetch-depth: 1
+
+      - name: Verify exact checkout
+        run: |
+          set -euo pipefail
+          test "$(git -C openclaw rev-parse HEAD)" = "${{ inputs.target_sha }}"
+          git -C openclaw log -1 --format='%H %s'
+
+      - name: Report host capabilities
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/report"
+          {
+            echo "== sw_vers =="; sw_vers
+            echo "== installed Xcodes =="; ls -d /Applications/Xcode*.app || true
+            echo "== default xcodebuild =="; xcodebuild -version
+            echo "== iphonesimulator sdk =="; xcrun --sdk iphonesimulator --show-sdk-version
+            echo "== watchos sdk =="; xcrun --sdk watchos --show-sdk-version || true
+            echo "== watchsimulator sdk =="; xcrun --sdk watchsimulator --show-sdk-version || true
+            echo "== swift =="; swift --version
+            echo "== rust =="; (rustup --version; rustc --version) 2>&1 || true
+            echo "== node =="; node --version
+            echo "== pnpm =="; pnpm --version || true
+          } | tee "$RUNNER_TEMP/report/host.txt"
+          xcrun simctl list runtimes 2>&1 | tee "$RUNNER_TEMP/report/sim-runtimes.txt"
+          xcrun simctl list devices available 2>&1 | tee "$RUNNER_TEMP/report/sim-devices.txt"
+
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          newest="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          echo "Selecting $newest"
+          sudo xcode-select --switch "$newest"
+          xcodebuild -version | tee "$RUNNER_TEMP/report/xcodebuild-version.txt"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.15.0"
+
+      - name: Install workspace dependencies
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --prefer-offline --optional
+          pnpm --version
+
+      - name: Install iOS generator tooling
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/swift-tools"
+          ./scripts/install-xcodegen.sh "$tools"
+          echo "$tools" >> "$GITHUB_PATH"
+          "$tools/xcodegen" --version
+
+      - name: Install pinned Watch Rust toolchain
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "::error::rustup not present on host"
+            exit 1
+          fi
+          watch_toolchain="$(awk -F '"' '/^channel =/ { print $2; exit }' apps/shared/OpenClawWatchRTC/rust-toolchain.toml)"
+          echo "watch_toolchain=$watch_toolchain"
+          rustup toolchain install "$watch_toolchain" --profile minimal --component rust-src
+          rustup run "$watch_toolchain" rustc --version | tee "$RUNNER_TEMP/report/watch-rustc.txt"
+
+      - name: Generate Xcode project
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          pnpm ios:gen
+          test -d apps/ios/OpenClaw.xcodeproj
+          xcodebuild -project apps/ios/OpenClaw.xcodeproj -list | tee "$RUNNER_TEMP/report/xcodebuild-list.txt"
+
+      - name: Build app for iOS Simulator
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          xcodebuild \
+            -project apps/ios/OpenClaw.xcodeproj \
+            -scheme OpenClaw \
+            -configuration Debug \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            build 2>&1 | tee "$RUNNER_TEMP/report/xcodebuild.log" | tail -60
+          app="$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/OpenClaw.app"
+          test -d "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | tee "$RUNNER_TEMP/report/bundle-id.txt"
+          du -sh "$app" | tee "$RUNNER_TEMP/report/app-size.txt"
+
+      - name: Upload probe report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-probe-${{ github.run_id }}
+          path: ${{ runner.temp }}/report
+          if-no-files-found: warn
+          retention-days: 7
