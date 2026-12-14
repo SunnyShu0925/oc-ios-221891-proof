@@ -183,7 +183,12 @@ jobs:
           env_target = pathlib.Path(env_source)
           env_text = env_target.read_text()
           env_pattern = re.compile(r"    @Environment\(\\\.toolbarVerticalEdge\) private var verticalEdge")
-          env_pruned, env_count = env_pattern.subn("    private var verticalEdge: Edge? { nil }", env_text)
+          env_stub = (
+              "    private var verticalEdge: Edge? {\n"
+              "        nil\n"
+              "    }"
+          )
+          env_pruned, env_count = env_pattern.subn(env_stub, env_text)
           if env_count:
               env_target.write_text(env_pruned)
               print(f"shim 3: stubbed {env_count} toolbarVerticalEdge environment key(s) in {env_source}")
