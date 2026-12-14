@@ -413,7 +413,9 @@ async function main() {
   if (!setupCode) throw new Error("could not create a setup code");
 
   simctl("boot", sim);
-  simctl("bootstatus", sim, "-b");
+  // First boot on a hosted runner pays a ~2 min data migration; the default
+  // 120s spawn timeout kills bootstatus mid-boot (status=null).
+  run("xcrun", ["simctl", "bootstatus", sim, "-b"], { timeoutMs: 600_000 });
   simctl("install", sim, appPath);
   await pairThroughOnboarding(setupCode);
 
@@ -436,7 +438,9 @@ async function main() {
     run("plutil", ["-replace", key, "-bool", "NO", keyboardPrefs], { allowFailure: true });
   }
   simctl("boot", sim);
-  simctl("bootstatus", sim, "-b");
+  // First boot on a hosted runner pays a ~2 min data migration; the default
+  // 120s spawn timeout kills bootstatus mid-boot (status=null).
+  run("xcrun", ["simctl", "bootstatus", sim, "-b"], { timeoutMs: 600_000 });
   simctl(
     "launch",
     "--terminate-running-process",
