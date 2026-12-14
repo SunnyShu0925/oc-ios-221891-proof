@@ -120,12 +120,28 @@ function axeInput(...axeArgs) {
   throw new Error(`axe ${axeArgs.slice(0, 4).join(" ")} failed:\n${last}`);
 }
 
+// Delete `count` characters from the focused field with Backspace (HID 42),
+// chunked into single key-sequence calls so one process sends many keys.
+function keyBackspaces(count) {
+  for (let sent = 0; sent < count; sent += 40) {
+    const chunk = Math.min(40, count - sent);
+    run(axe, ["key-sequence", "--keycodes", Array(chunk).fill("42").join(","), "--udid", sim], {
+      timeoutMs: 90_000,
+      allowFailure: true,
+    });
+  }
+}
+
 // type may have partially entered text before an interruption; clear the focused
-// field (Cmd+A then Backspace) before retrying so the text is not duplicated.
+// field before retrying so the text is not duplicated. Cmd+A select-all proved
+// unreliable on the hosted simulator (r14: the retry appended a second full copy
+// after the truncated first one), so delete by length with repeated Backspace
+// and keep Cmd+A only as a belt-and-braces finisher.
 function axeType(text) {
   let last = "";
   for (let attempt = 0; attempt < 5; attempt += 1) {
     if (attempt > 0) {
+      keyBackspaces(text.length * 2 + 20);
       run(axe, ["key-combo", "--modifiers", "227", "--key", "4", "--udid", sim], { allowFailure: true });
       run(axe, ["key", "42", "--udid", sim], { allowFailure: true });
       run("sleep", ["1"], { allowFailure: true });
@@ -471,7 +487,36 @@ async function pairThroughOnboarding(setupCode) {
 
   const deadline = Date.now() + 300_000;
   const lastTap = new Map();
+  // typedCode means "the field verifiably holds exactly the setup code", not
+  // "a type command was sent" (r14 latched it on send and never recovered from
+  // a corrupted value).
   let typedCode = false;
+  let applyTaps = 0;
+  let codeRetypes = 0;
+
+  const codeFieldMatch = (node) => (node.AXLabel ?? "").includes("Enter setup code");
+  const readCodeValue = () => {
+    try {
+      const field = describeUi().find(codeFieldMatch);
+      if (!field) return null;
+      const value = String(field.AXValue ?? "");
+      // An empty field can report its placeholder as the value.
+      return value === (field.AXLabel ?? "").trim() ? "" : value;
+    } catch {
+      return null;
+    }
+  };
+  const clearCodeField = () => {
+    for (let round = 0; round < 4; round += 1) {
+      const value = readCodeValue();
+      if (value === "") return;
+      keyBackspaces(Math.max((value ?? "").length, setupCode.length) + 12);
+      run(axe, ["key-combo", "--modifiers", "227", "--key", "4", "--udid", sim], { allowFailure: true });
+      run(axe, ["key", "42", "--udid", sim], { allowFailure: true });
+      run("sleep", ["1"], { allowFailure: true });
+    }
+    throw new Error(`could not clear the setup code field (still reads: ${readCodeValue()})`);
+  };
   // At launch the accessibility tree briefly holds only the underlying tab shell,
   // because the wizard is presented a moment later over it. Accepting that as
   // "paired" put the driver on the intro screen, where the Continue button covers
@@ -582,6 +627,18 @@ async function pairThroughOnboarding(setupCode) {
     sawWizard = true;
     connectedStreak = 0;
 
+    // The app rejects a malformed code with an inline error and stays on the
+    // manual-setup step. r14 kept typedCode latched through that rejection and
+    // then hammered a no-op Apply. Treat the error as "code not entered".
+    const codeRejected = nodes.some((node) =>
+      `${node.AXLabel ?? ""} ${node.AXValue ?? ""}`.includes("Setup code not recognized"),
+    );
+    if (codeRejected && typedCode) {
+      note("app rejected the setup code; clearing and re-entering");
+      typedCode = false;
+      applyTaps = 0;
+    }
+
     // A local-network / trust alert can sit above the wizard on a fresh install.
     const allow = nodes.find(labelMatch("Allow"));
     if (allow) {
@@ -637,14 +694,31 @@ async function pairThroughOnboarding(setupCode) {
     // next pass sees Apply enabled.
     const apply = nodes.find(labelMatch("Apply"));
     if (apply && !(codeField && !typedCode)) {
-      tapOnce("Apply", "Apply", apply);
-      await delay(2_500);
-      continue;
+      // No-progress guard: three landed Apply taps that never left the
+      // manual-setup screen mean the staged value is not what the app wants.
+      // Re-enter the code instead of tapping a fourth time (r14: five no-op
+      // taps ended in "Input stopped").
+      if (codeField && applyTaps >= 3) {
+        note("Apply made no progress; re-entering the setup code");
+        typedCode = false;
+        applyTaps = 0;
+      } else {
+        if (tapOnce("Apply", "Apply", apply)) applyTaps += 1;
+        await delay(2_500);
+        continue;
+      }
     }
 
     if (codeField) {
-      if (!typedCode) {
-        note("setup code field found");
+      const currentValue = String(codeField.AXValue ?? "");
+      if (!typedCode || currentValue !== setupCode) {
+        if (codeRetypes >= 4) {
+          throw new Error(
+            `setup code never stuck in the field (reads: ${currentValue.slice(0, 80)})`,
+          );
+        }
+        codeRetypes += 1;
+        note(`setup code field found (entry attempt ${codeRetypes})`);
         try {
           tapNode(codeField, codeField.AXLabel);
         } catch (error) {
@@ -658,11 +732,22 @@ async function pairThroughOnboarding(setupCode) {
           await delay(1_000);
           continue;
         }
-        typedCode = true;
         await delay(800);
+        clearCodeField();
         axeType(setupCode);
         await delay(800);
-        note("setup code entered");
+        // Verify what the field actually holds before letting Apply run: r14
+        // died because a truncated first copy plus a full second copy sat in
+        // the field and the app rejected the concatenation.
+        const entered = readCodeValue();
+        if (entered === setupCode) {
+          typedCode = true;
+          applyTaps = 0;
+          note("setup code entered and verified");
+        } else {
+          typedCode = false;
+          note(`setup code mismatch after typing (reads: ${String(entered).slice(0, 80)}); retrying`);
+        }
       }
       await delay(1_200);
       continue;
