@@ -98,7 +98,7 @@ const axeRun = (...axeArgs) => run(axe, [...axeArgs, "--udid", sim], { timeoutMs
 // FBSimulatorHIDSessionError.interrupted). AXe's own advice is to re-read the
 // screen and retry, so wrap tap/gesture input with that retry.
 const transientAxe = (result) =>
-  /Input stopped|inputFailed|screen changed|screenChanged|refused|busy|timed out|Try again|inconsistent screen/i.test(
+  /Input stopped|inputFailed|screen changed|screenChanged|refused|busy|timed out|Try again|inconsistent screen|Nothing accessible is at the matched element|tap point|Scroll the element into view/i.test(
     `${result.stderr || ""}${result.stdout || ""}`,
   );
 
@@ -143,8 +143,14 @@ function deviceBooted() {
 // First boot on a hosted runner pays a ~2 min data migration, so the default
 // 120s spawn timeout kills bootstatus mid-boot (status=null). Give it room, and
 // fall back to polling device state if bootstatus hangs after printing Finished.
-function bootSim() {
-  run("xcrun", ["simctl", "boot", sim], { allowFailure: true });
+//
+// `simctl boot` returns as soon as the boot is queued, so the slow part can
+// overlap the gateway/dist build instead of running after it.
+function startSimBoot() {
+  run("xcrun", ["simctl", "boot", sim], { timeoutMs: 120_000, allowFailure: true });
+}
+
+function waitForSimBoot() {
   const result = run("xcrun", ["simctl", "bootstatus", sim, "-b"], {
     timeoutMs: 600_000,
     allowFailure: true,
@@ -156,6 +162,11 @@ function bootSim() {
     run("sleep", ["2"], { allowFailure: true });
   }
   throw new Error(`simulator ${sim} did not reach Booted state`);
+}
+
+function bootSim() {
+  startSimBoot();
+  waitForSimBoot();
 }
 
 // ---------------------------------------------------------------- app metadata
@@ -278,11 +289,36 @@ async function proofState() {
 
 let sim = process.env.IOS_SIM ?? "";
 if (!sim) {
-  sim = simctl(
-    "create",
-    `openclaw-streaming-proof-${phase}-${Date.now()}`,
-    flag("device", "iPhone 17"),
-  ).stdout.trim();
+  // Do not `simctl create` here. A freshly created device is bound to whatever
+  // runtime CoreSimulator picks by default, and the hosted image ships runtimes
+  // (iOS 26.5) that are only partially provisioned -- booting one wedges
+  // CoreSimulatorService, after which every `simctl` call returns "(null)".
+  // The image's own pre-created devices are provisioned and boot far faster,
+  // so reuse one and erase it for a clean slate instead.
+  const listed = JSON.parse(run("xcrun", ["simctl", "list", "devices", "available", "-j"]).stdout);
+  const preferredRuntimes = ["iOS-26-2"];
+  const preferredDevices = ["iPhone 17", "iPhone 16e", "iPhone Air", "iPhone 17e", "iPhone 17 Pro"];
+  const candidates = [];
+  for (const [runtime, devices] of Object.entries(listed.devices)) {
+    if (!runtime.includes("iOS")) continue;
+    for (const device of devices) {
+      if (device.isAvailable === false) continue;
+      candidates.push({ runtime, ...device });
+    }
+  }
+  const ranked = candidates.sort((a, b) => {
+    const runtimeDelta =
+      (preferredRuntimes.indexOf(a.runtime.split(".").pop()) + 1 || 99) -
+      (preferredRuntimes.indexOf(b.runtime.split(".").pop()) + 1 || 99);
+    if (runtimeDelta !== 0) return runtimeDelta;
+    const deviceDelta =
+      (preferredDevices.indexOf(a.name) + 1 || 99) - (preferredDevices.indexOf(b.name) + 1 || 99);
+    return deviceDelta;
+  });
+  if (!ranked.length) throw new Error("no available iPhone simulator on this runner");
+  sim = ranked[0].udid;
+  note(`reusing ${ranked[0].runtime.split(".").pop()} ${ranked[0].name} (${sim})`);
+  run("xcrun", ["simctl", "shutdown", sim], { timeoutMs: 120_000, allowFailure: true });
 }
 note(`sim=${sim}`);
 
@@ -365,9 +401,30 @@ async function stopRecording() {
 
 // ----------------------------------------------------------------------- drive
 
+// The matched node can exist in the accessibility tree while the screen is still
+// animating (right after onboarding hands off to chat), or while something else
+// covers its tap point. Read the frame until it stops moving, then tap.
+async function tapWhenStable(identifier, totalMs = 30_000) {
+  const deadline = Date.now() + totalMs;
+  let previousFrame = null;
+  for (;;) {
+    const node = await waitForIdentifier(identifier, Math.max(5_000, deadline - Date.now()));
+    const frame = JSON.stringify(node.AXFrame ?? node.frame ?? null);
+    if (frame === previousFrame && frame !== "null") {
+      axeInput("tap", "--id", identifier);
+      return;
+    }
+    previousFrame = frame;
+    if (Date.now() > deadline) {
+      axeInput("tap", "--id", identifier);
+      return;
+    }
+    await delay(600);
+  }
+}
+
 async function sendMessage(text) {
-  await waitForIdentifier("chat-message-input");
-  axeInput("tap", "--id", "chat-message-input");
+  await tapWhenStable("chat-message-input");
   await delay(600);
   axeType(text);
   await delay(600);
@@ -405,10 +462,19 @@ async function pairThroughOnboarding(setupCode) {
     "en_US",
   );
   note("app launched; driving onboarding");
+  const launchAt = Date.now();
 
   const deadline = Date.now() + 300_000;
   const lastTap = new Map();
   let typedCode = false;
+  // At launch the accessibility tree briefly holds only the underlying tab shell,
+  // because the wizard is presented a moment later over it. Accepting that as
+  // "paired" put the driver on the intro screen, where the Continue button covers
+  // the composer's tap point. So completion requires (a) that a wizard control has
+  // actually been seen, and (b) that the connected condition holds three
+  // consecutive reads.
+  let sawWizard = false;
+  let connectedStreak = 0;
 
   const tapOnce = (key, label, node) => {
     const previous = lastTap.get(key) ?? 0;
@@ -427,10 +493,56 @@ async function pairThroughOnboarding(setupCode) {
       nodes = [];
     }
 
-    if (nodes.some(idMatch("chat-message-input"))) {
-      note("paired through real onboarding");
-      return;
+    const hasLabel = (label) => nodes.some(labelMatch(label));
+    const codeField = nodes.find((node) => (node.AXLabel ?? "").includes("Enter setup code"));
+
+    // The wizard is presented OVER the tab shell, so the chat composer exists in
+    // the accessibility tree from the very first frame. Completion therefore has
+    // to be proven by the absence of every onboarding control plus a live gateway
+    // connection -- not by the presence of the composer.
+    const onboardingVisible =
+      Boolean(codeField) ||
+      hasLabel("Continue") ||
+      hasLabel("Connect Manually") ||
+      hasLabel("Scan QR") ||
+      hasLabel("Connect Gateway") ||
+      hasLabel("Go to Chat") ||
+      hasLabel("Apply") ||
+      // The staged-setup connect step has no distinctive button of its own
+      // ("Connect" also exists on the disconnected chat screen), so key off its
+      // section header and its escape hatch instead.
+      hasLabel("Setup Link") ||
+      hasLabel("Use Manual Setup");
+
+    if (!onboardingVisible) {
+      if (!sawWizard && Date.now() - launchAt < 45_000) {
+        // Neither the wizard nor anything else recognisable yet; keep watching.
+        await delay(700);
+        continue;
+      }
+      if (hasLabel("Not connected yet")) {
+        connectedStreak = 0;
+        if (Date.now() > deadline) {
+          throw new Error("chat is open but the gateway never connected");
+        }
+        await delay(1_000);
+        continue;
+      }
+      if (nodes.some(idMatch("chat-message-input"))) {
+        connectedStreak += 1;
+        if (connectedStreak >= 3) {
+          note(`paired through real onboarding (wizard seen: ${sawWizard})`);
+          return;
+        }
+        await delay(900);
+        continue;
+      }
+      connectedStreak = 0;
+      await delay(700);
+      continue;
     }
+    sawWizard = true;
+    connectedStreak = 0;
 
     // A local-network / trust alert can sit above the wizard on a fresh install.
     const allow = nodes.find(labelMatch("Allow"));
@@ -447,6 +559,20 @@ async function pairThroughOnboarding(setupCode) {
       continue;
     }
 
+    // After Apply the wizard pushes the connect step with the setup link staged;
+    // its primary action is a plain "Connect". While that attempt runs the same
+    // button reads "Connecting…", so only the idle label is tappable here.
+    if (hasLabel("Connecting…") || hasLabel("Retry Connection")) {
+      await delay(1_500);
+      continue;
+    }
+    const connectButton = nodes.find(labelMatch("Connect"));
+    if (connectButton) {
+      if (tapOnce("Connect", "Connect", connectButton)) await delay(2_000);
+      else await delay(1_200);
+      continue;
+    }
+
     const apply = nodes.find(labelMatch("Apply"));
     if (apply) {
       tapOnce("Apply", "Apply", apply);
@@ -454,7 +580,6 @@ async function pairThroughOnboarding(setupCode) {
       continue;
     }
 
-    const codeField = nodes.find((node) => (node.AXLabel ?? "").includes("Enter setup code"));
     if (codeField) {
       if (!typedCode) {
         typedCode = true;
@@ -559,6 +684,12 @@ async function driveScenario(index) {
 }
 
 async function main() {
+  // The boot is the longest single stall (~5 min on a hosted runner) and it does
+  // not depend on the gateway or on the first `run-node` TypeScript build, so
+  // start it first and let it overlap both.
+  note("booting simulator (in parallel with gateway start)");
+  startSimBoot();
+
   configureProfile();
   await startMock();
   await startGateway();
@@ -567,8 +698,7 @@ async function main() {
     .at(-1);
   if (!setupCode) throw new Error("could not create a setup code");
 
-  note("booting simulator");
-  bootSim();
+  waitForSimBoot();
   note("simulator booted; installing app");
   simctl("install", sim, appPath);
   note("app installed");
@@ -604,6 +734,14 @@ async function main() {
     "en_US",
   );
   await waitForIdentifier("chat-message-input");
+  // Same trap as in onboarding: the composer is in the tree before the gateway
+  // link is live, so wait until the disconnected placeholder is gone.
+  const connectedDeadline = Date.now() + 120_000;
+  while (describeUi().some(labelMatch("Not connected yet"))) {
+    if (Date.now() > connectedDeadline) throw new Error("gateway did not reconnect after relaunch");
+    await delay(1_000);
+  }
+  note("relaunched with saved pairing; gateway connected");
 
   for (let index = 0; index < 3; index += 1) {
     await driveScenario(index);
