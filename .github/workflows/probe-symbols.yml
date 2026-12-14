@@ -1,0 +1,119 @@
+name: probe-symbols
+
+# Cheap symbol probe: which SwiftUI toolbar APIs exist in the iOS SDK that a
+# GitHub-hosted macOS runner actually ships? Used to size the compile shim for
+# the iOS streaming-fade proof, because the app under proof targets Xcode 27.1
+# while hosted images top out at Xcode 26.x.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  symbols:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          newest="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          sudo xcode-select --switch "$newest"
+          xcodebuild -version
+          echo "sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          echo "sdkpath=$(xcrun --sdk iphonesimulator --show-sdk-path)"
+
+      - name: Typecheck toolbar symbols
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sym"
+          mkdir -p "$work"
+          sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          report="$RUNNER_TEMP/symbols.txt"
+          : > "$report"
+
+          probe() {
+            name="$1"
+            body="$2"
+            cat > "$work/case.swift" <<SWIFT
+          import SwiftUI
+          import UIKit
+          $body
+          SWIFT
+            if xcrun swiftc -typecheck -sdk "$sdk" -target arm64-apple-ios26.2-simulator "$work/case.swift" > "$work/$name.log" 2>&1; then
+              echo "PASS $name" | tee -a "$report"
+            else
+              echo "FAIL $name" | tee -a "$report"
+              sed 's/^/    /' "$work/$name.log" | head -12 | tee -a "$report"
+            fi
+          }
+
+          probe axisBehaviorOnToolbarItem '
+          struct S1: View {
+            var body: some View {
+              Text("x").toolbar {
+                ToolbarItem(placement: .principal) { Text("y") }
+                  .axisBehavior(.horizontalOnly)
+              }
+            }
+          }'
+
+          probe visibilityPriorityOnToolbarItem '
+          struct S2: View {
+            var body: some View {
+              Text("x").toolbar {
+                ToolbarItem(placement: .principal) { Text("y") }
+                  .visibilityPriority(.high)
+              }
+            }
+          }'
+
+          probe sharedBackgroundVisibilityOnToolbarItem '
+          struct S3: View {
+            var body: some View {
+              Text("x").toolbar {
+                ToolbarItem(placement: .principal) { Text("y") }
+                  .sharedBackgroundVisibility(.hidden)
+              }
+            }
+          }'
+
+          probe toolbarVerticalEdgeEnvironment '
+          struct S4: View {
+            @Environment(\.toolbarVerticalEdge) private var edge
+            var body: some View { Text(self.edge == nil ? "a" : "b") }
+          }'
+
+          probe scrollEdgeEffectStyle '
+          struct S5: View {
+            var body: some View {
+              Text("x").scrollEdgeEffectStyle(.soft, for: .vertical)
+            }
+          }'
+
+          probe toolbarSpacer '
+          struct S6: View {
+            var body: some View {
+              Text("x").toolbar {
+                DefaultToolbarItem(kind: .search, placement: .bottomBar)
+                ToolbarSpacer(.fixed, placement: .bottomBar)
+                ToolbarItem(placement: .bottomBar) { Text("y") }
+              }
+            }
+          }'
+
+          probe glassButtonStyle '
+          struct S7: View {
+            var body: some View { Button("x") {}.buttonStyle(.glass) }
+          }'
+
+      - name: Upload symbol report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbol-probe-${{ github.run_id }}
+          path: ${{ runner.temp }}/symbols.txt
+          if-no-files-found: warn
+          retention-days: 7
