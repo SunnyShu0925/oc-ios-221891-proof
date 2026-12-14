@@ -500,6 +500,10 @@ async function pairThroughOnboarding(setupCode) {
   };
 
   const tapOnce = (key, label, node) => {
+    // A disabled button (Apply/Continue before their prerequisites are met)
+    // cannot advance the screen, and AXe HID taps on it die as "Input stopped"
+    // even after retries. Skip it; the loop services whatever enables it.
+    if (node?.enabled === false) return false;
     const previous = lastTap.get(key) ?? 0;
     if (Date.now() - previous < 4_000) return false;
     lastTap.set(key, Date.now());
@@ -627,8 +631,12 @@ async function pairThroughOnboarding(setupCode) {
       }
     }
 
+    // Apply shares the manual-setup screen with the code field and stays
+    // disabled until a code is entered. Tapping it first killed r13 ("Input
+    // stopped" on a disabled button, 5 retries). Enter the code first; the
+    // next pass sees Apply enabled.
     const apply = nodes.find(labelMatch("Apply"));
-    if (apply) {
+    if (apply && !(codeField && !typedCode)) {
       tapOnce("Apply", "Apply", apply);
       await delay(2_500);
       continue;
