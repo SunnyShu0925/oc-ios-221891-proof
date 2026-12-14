@@ -454,6 +454,18 @@ jobs:
           echo "AXE_BIN=$axe_bin" >> "$GITHUB_ENV"
           "$axe_bin" --version
 
+      - name: Build workspace runtime
+        working-directory: openclaw
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          # The CLI entry (scripts/run-node.mjs) builds dist on first use, which is
+          # a cold `build-all` (tsdown alone measured 6m18s; the plugin and
+          # postbuild phases push the total past 10 min). Doing it here keeps that
+          # cost out of the 35-minute scenario-driving budget, and out of the
+          # driver's per-command spawn timeout.
+          pnpm build 2>&1 | tee "$RUNNER_TEMP/report/build-all.log" | tail -40
+
       - name: Drive proof scenarios on the simulator
         timeout-minutes: 35
         env:

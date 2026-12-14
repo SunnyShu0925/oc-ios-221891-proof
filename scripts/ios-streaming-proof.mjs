@@ -88,9 +88,14 @@ const simctl = (...simArgs) => run("xcrun", ["simctl", ...simArgs], { timeoutMs:
 // Source-tree entry: run-node.mjs auto-builds dist on first use (the raw
 // openclaw.mjs launcher requires a prebuilt dist/entry.js and fails here).
 // The first call pays the one-time TypeScript build; later calls reuse it.
+// The first call also pays the whole `build-all` pipeline (tsdown alone measured
+// 6m18s on a hosted runner, and the remaining plugin/postbuild phases push the
+// total past 10 minutes), so the spawn timeout has to cover a cold build. With
+// the old 600s budget the very first CLI call died as `status=null`, i.e. it was
+// killed mid-build rather than failing.
 const openclaw = (...cliArgs) =>
   run("node", ["scripts/run-node.mjs", "--profile", profile, ...cliArgs], {
-    timeoutMs: 600_000,
+    timeoutMs: 1_800_000,
   }).stdout.trim();
 const axeRun = (...axeArgs) => run(axe, [...axeArgs, "--udid", sim], { timeoutMs: 90_000 });
 
