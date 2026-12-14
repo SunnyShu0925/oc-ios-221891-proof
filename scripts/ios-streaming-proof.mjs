@@ -318,10 +318,8 @@ const nodeIdentifier = (node) => node.AXUniqueId ?? node.AXIdentifier ?? "";
 const waitForIdentifier = (identifier, totalMs = 60_000) =>
   waitFor((node) => nodeIdentifier(node) === identifier, `identifier ${identifier}`, totalMs);
 
-async function tapLabel(label, waitSeconds = 30) {
-  axeInput("tap", "--label", label, "--wait-timeout", String(waitSeconds));
-  await delay(700);
-}
+const labelMatch = (label) => (node) => (node.AXLabel ?? "").trim() === label;
+const idMatch = (identifier) => (node) => nodeIdentifier(node) === identifier;
 
 // --------------------------------------------------------------------- capture
 
@@ -377,6 +375,22 @@ async function sendMessage(text) {
   note(`sent "${text}"`);
 }
 
+function tapNode(node, fallbackLabel) {
+  const id = nodeIdentifier(node);
+  if (id) {
+    axeInput("tap", "--id", id);
+    return id;
+  }
+  axeInput("tap", "--label", fallbackLabel);
+  return fallbackLabel;
+}
+
+// Drive the real onboarding flow by observing the screen instead of assuming a
+// fixed order. Every branch is a real app control; nothing here injects pairing
+// state. The loop exists because hosted-simulator HID input is flaky: a tap can
+// land late or be dropped, so re-reading the screen and re-tapping is the only
+// reliable way forward, and it removes the minute-long blind `--wait-timeout`
+// stalls that dominated the earlier runs.
 async function pairThroughOnboarding(setupCode) {
   note("launching app with reset-onboarding");
   simctl(
@@ -390,30 +404,99 @@ async function pairThroughOnboarding(setupCode) {
     "-AppleLocale",
     "en_US",
   );
-  note("app launched; tapping Continue");
-  await tapLabel("Continue", 60);
-  note("tapped Continue");
-  await tapLabel("Connect Manually", 30);
-  note("tapped Connect Manually");
-  const field = await waitFor(
-    (node) => (node.AXLabel ?? "").includes("Enter setup code"),
-    "setup code field",
-    30_000,
-  );
-  axeInput("tap", "--label", field.AXLabel);
-  await delay(600);
-  axeType(setupCode);
-  await delay(600);
-  note("setup code entered");
-  await tapLabel("Apply", 20);
-  note("tapped Apply");
-  // "Go to Chat" can sit below the fold on the pairing success screen.
-  run(axe, ["gesture", "scroll-up", "--until-label", "Go to Chat", "--udid", sim], {
-    allowFailure: true,
-  });
-  await tapLabel("Go to Chat", 30);
-  await waitForIdentifier("chat-message-input", 60_000);
-  note("paired through real onboarding");
+  note("app launched; driving onboarding");
+
+  const deadline = Date.now() + 300_000;
+  const lastTap = new Map();
+  let typedCode = false;
+
+  const tapOnce = (key, label, node) => {
+    const previous = lastTap.get(key) ?? 0;
+    if (Date.now() - previous < 4_000) return false;
+    lastTap.set(key, Date.now());
+    const target = tapNode(node, label);
+    note(`tapped ${key} (${target})`);
+    return true;
+  };
+
+  for (;;) {
+    let nodes = [];
+    try {
+      nodes = describeUi();
+    } catch {
+      nodes = [];
+    }
+
+    if (nodes.some(idMatch("chat-message-input"))) {
+      note("paired through real onboarding");
+      return;
+    }
+
+    // A local-network / trust alert can sit above the wizard on a fresh install.
+    const allow = nodes.find(labelMatch("Allow"));
+    if (allow) {
+      tapOnce("Allow", "Allow", allow);
+      await delay(1_200);
+      continue;
+    }
+
+    const goToChat = nodes.find(labelMatch("Go to Chat"));
+    if (goToChat) {
+      tapOnce("Go to Chat", "Go to Chat", goToChat);
+      await delay(1_200);
+      continue;
+    }
+
+    const apply = nodes.find(labelMatch("Apply"));
+    if (apply) {
+      tapOnce("Apply", "Apply", apply);
+      await delay(2_500);
+      continue;
+    }
+
+    const codeField = nodes.find((node) => (node.AXLabel ?? "").includes("Enter setup code"));
+    if (codeField) {
+      if (!typedCode) {
+        typedCode = true;
+        note("setup code field found");
+        tapNode(codeField, codeField.AXLabel);
+        await delay(800);
+        axeType(setupCode);
+        await delay(800);
+        note("setup code entered");
+      }
+      await delay(1_200);
+      continue;
+    }
+
+    const manual = nodes.find(labelMatch("Connect Manually"));
+    if (manual) {
+      if (tapOnce("Connect Manually", "Connect Manually", manual)) await delay(1_500);
+      continue;
+    }
+
+    // Intro step. Matched last so an onboarding "Continue" never shadows a more
+    // specific control on a later screen.
+    const introContinue = nodes.find(labelMatch("Continue"));
+    if (introContinue) {
+      if (tapOnce("Continue", "Continue", introContinue)) await delay(1_500);
+      else await delay(1_000);
+      continue;
+    }
+
+    if (Date.now() > deadline) {
+      const labels = [
+        ...new Set(nodes.map((node) => (node.AXLabel ?? "").trim()).filter(Boolean)),
+      ];
+      throw new Error(
+        `onboarding never reached chat; on screen: ${labels.slice(0, 30).join(" | ") || "(no labels)"}`,
+      );
+    }
+
+    // Nothing recognised: the next control may be below the fold.
+    run(axe, ["gesture", "scroll-up", "--udid", sim], { allowFailure: true });
+    await delay(1_000);
+  }
 }
 
 async function stillAt(burstAt, offsetMs, name) {

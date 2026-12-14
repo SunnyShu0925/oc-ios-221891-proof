@@ -28,19 +28,26 @@ on:
         required: true
         type: choice
         options: [before, after]
+      build_run_id:
+        description: "Optional: reuse an existing run's app artifact instead of rebuilding (0 = build)"
+        required: false
+        default: "0"
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ios-streaming-proof-${{ inputs.phase }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  proof:
-    name: ios proof ${{ inputs.phase }}
+  build:
+    name: build app ${{ inputs.phase }}
+    if: inputs.build_run_id == '0'
     runs-on: macos-26
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - name: Validate SHA
         run: |
@@ -296,12 +303,17 @@ jobs:
         run: |
           set -euo pipefail
           set -o pipefail
+          # Hosted runners are Apple Silicon, so the simulator only ever needs the
+          # arm64 slice. Without this the build compiles every Swift file twice
+          # (arm64 + x86_64) and takes ~24 min instead of ~12.
           xcodebuild \
             -project apps/ios/OpenClaw.xcodeproj \
             -scheme OpenClaw \
             -configuration Debug \
             -destination "generic/platform=iOS Simulator" \
             -derivedDataPath "$RUNNER_TEMP/dd" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGN_IDENTITY=- \
             CODE_SIGN_STYLE=Manual \
@@ -312,6 +324,123 @@ jobs:
           test -d "$app"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | tee "$RUNNER_TEMP/report/bundle-id.txt"
           du -sh "$app" | tee "$RUNNER_TEMP/report/app-size.txt"
+          lipo -info "$app/OpenClaw" | tee "$RUNNER_TEMP/report/app-arch.txt"
+          # upload-artifact normalizes permission bits, which strips the +x on the
+          # bundle executable and makes the app uninstallable. Archive the bundle
+          # so tar restores the exact modes on the proof job.
+          tar -czf "$RUNNER_TEMP/OpenClaw.app.tar.gz" -C "$(dirname "$app")" OpenClaw.app
+          du -sh "$RUNNER_TEMP/OpenClaw.app.tar.gz"
+
+      - name: Upload built app
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ inputs.phase }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/OpenClaw.app.tar.gz
+          retention-days: 14
+
+  proof:
+    name: ios proof ${{ inputs.phase }}
+    needs: [build]
+    # Run when the build succeeded, or when the build was skipped because a
+    # previous run's app artifact is being reused.
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Validate SHA
+        run: |
+          set -euo pipefail
+          if [[ ! "${{ inputs.target_sha }}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::target_sha must be a lowercase 40-character commit SHA"
+            exit 2
+          fi
+
+      - name: Checkout proof harness
+        uses: actions/checkout@v4
+        with:
+          path: proof
+
+      - name: Report host capabilities
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/report"
+          {
+            echo "== sw_vers =="; sw_vers
+            echo "== default xcodebuild =="; xcodebuild -version
+            echo "== iphonesimulator sdk =="; xcrun --sdk iphonesimulator --show-sdk-version
+            echo "== node =="; node --version
+          } | tee "$RUNNER_TEMP/report/host.txt"
+          xcrun simctl list runtimes 2>&1 | tee "$RUNNER_TEMP/report/sim-runtimes.txt"
+          xcrun simctl list devices available 2>&1 | tee "$RUNNER_TEMP/report/sim-devices.txt"
+
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          newest="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          echo "Selecting $newest"
+          sudo xcode-select --switch "$newest"
+          xcodebuild -version | tee "$RUNNER_TEMP/report/xcodebuild-version.txt"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.15.0"
+
+      - name: Checkout candidate at exact SHA
+        uses: actions/checkout@v4
+        with:
+          repository: SunnyShu0925/openclaw
+          ref: ${{ inputs.target_sha }}
+          path: openclaw
+          fetch-depth: 1
+
+      - name: Verify exact checkout
+        run: |
+          set -euo pipefail
+          test "$(git -C openclaw rev-parse HEAD)" = "${{ inputs.target_sha }}"
+          git -C openclaw log -1 --format='%H %s'
+
+      - name: Install workspace dependencies
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --prefer-offline --optional
+          pnpm --version
+
+      - name: Install pinned Watch Rust toolchain
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          watch_toolchain="$(awk -F '"' '/^channel =/ { print $2; exit }' apps/shared/OpenClawWatchRTC/rust-toolchain.toml)"
+          echo "watch_toolchain=$watch_toolchain"
+          rustup toolchain install "$watch_toolchain" --profile minimal --component rust-src
+          rustup run "$watch_toolchain" rustc --version | tee "$RUNNER_TEMP/report/watch-rustc.txt"
+
+      - name: Fetch app bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: app-${{ inputs.phase }}-${{ inputs.build_run_id == '0' && github.run_id || inputs.build_run_id }}
+          path: ${{ runner.temp }}/app
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run_id == '0' && github.run_id || inputs.build_run_id }}
+
+      - name: Verify app bundle
+        run: |
+          set -euo pipefail
+          tar -xzf "$RUNNER_TEMP/app/OpenClaw.app.tar.gz" -C "$RUNNER_TEMP/app"
+          app="$RUNNER_TEMP/app/OpenClaw.app"
+          test -d "$app"
+          exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")"
+          test -x "$app/$exe"
+          lipo -info "$app/$exe" | tee "$RUNNER_TEMP/report/app-arch.txt"
+          du -sh "$app" | tee "$RUNNER_TEMP/report/app-size.txt"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | tee "$RUNNER_TEMP/report/bundle-id.txt"
 
       - name: Install AXe (simulator UI automation)
         run: |
@@ -333,7 +462,7 @@ jobs:
           set -o pipefail
           node proof/scripts/ios-streaming-proof.mjs \
             --phase "${{ inputs.phase }}" \
-            --app "$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/OpenClaw.app" \
+            --app "$RUNNER_TEMP/app/OpenClaw.app" \
             --repo "$GITHUB_WORKSPACE/openclaw" \
             --mock "$GITHUB_WORKSPACE/proof/scripts/ios-streaming-proof-mock.mjs" \
             --axe "$AXE_BIN" \
