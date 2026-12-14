@@ -83,8 +83,13 @@ function run(command, commandArgs, options = {}) {
 }
 
 const simctl = (...simArgs) => run("xcrun", ["simctl", ...simArgs]);
+// Source-tree entry: run-node.mjs auto-builds dist on first use (the raw
+// openclaw.mjs launcher requires a prebuilt dist/entry.js and fails here).
+// The first call pays the one-time TypeScript build; later calls reuse it.
 const openclaw = (...cliArgs) =>
-  run("node", ["openclaw.mjs", "--profile", profile, ...cliArgs]).stdout.trim();
+  run("node", ["scripts/run-node.mjs", "--profile", profile, ...cliArgs], {
+    timeoutMs: 600_000,
+  }).stdout.trim();
 const axeRun = (...axeArgs) => run(axe, [...axeArgs, "--udid", sim], { timeoutMs: 90_000 });
 
 // ---------------------------------------------------------------- app metadata
