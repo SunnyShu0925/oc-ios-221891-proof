@@ -92,6 +92,29 @@ const openclaw = (...cliArgs) =>
   }).stdout.trim();
 const axeRun = (...axeArgs) => run(axe, [...axeArgs, "--udid", sim], { timeoutMs: 90_000 });
 
+function deviceBooted() {
+  const out = run("xcrun", ["simctl", "list", "devices"], { timeoutMs: 30_000 }).stdout;
+  return out.split("\n").some((line) => line.includes(sim) && line.includes("(Booted)"));
+}
+
+// First boot on a hosted runner pays a ~2 min data migration, so the default
+// 120s spawn timeout kills bootstatus mid-boot (status=null). Give it room, and
+// fall back to polling device state if bootstatus hangs after printing Finished.
+function bootSim() {
+  run("xcrun", ["simctl", "boot", sim], { allowFailure: true });
+  const result = run("xcrun", ["simctl", "bootstatus", sim, "-b"], {
+    timeoutMs: 600_000,
+    allowFailure: true,
+  });
+  if (result.status === 0) return;
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    if (deviceBooted()) return;
+    run("sleep", ["2"], { allowFailure: true });
+  }
+  throw new Error(`simulator ${sim} did not reach Booted state`);
+}
+
 // ---------------------------------------------------------------- app metadata
 
 const bundleId = run("/usr/libexec/PlistBuddy", [
@@ -412,10 +435,7 @@ async function main() {
     .at(-1);
   if (!setupCode) throw new Error("could not create a setup code");
 
-  simctl("boot", sim);
-  // First boot on a hosted runner pays a ~2 min data migration; the default
-  // 120s spawn timeout kills bootstatus mid-boot (status=null).
-  run("xcrun", ["simctl", "bootstatus", sim, "-b"], { timeoutMs: 600_000 });
+  bootSim();
   simctl("install", sim, appPath);
   await pairThroughOnboarding(setupCode);
 
@@ -437,10 +457,7 @@ async function main() {
   for (const key of ["HardwareKeyboardLastSeen", "AutomaticMinimizationEnabled"]) {
     run("plutil", ["-replace", key, "-bool", "NO", keyboardPrefs], { allowFailure: true });
   }
-  simctl("boot", sim);
-  // First boot on a hosted runner pays a ~2 min data migration; the default
-  // 120s spawn timeout kills bootstatus mid-boot (status=null).
-  run("xcrun", ["simctl", "bootstatus", sim, "-b"], { timeoutMs: 600_000 });
+  bootSim();
   simctl(
     "launch",
     "--terminate-running-process",
