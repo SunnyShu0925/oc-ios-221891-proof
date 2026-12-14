@@ -82,7 +82,9 @@ function run(command, commandArgs, options = {}) {
   return result;
 }
 
-const simctl = (...simArgs) => run("xcrun", ["simctl", ...simArgs]);
+// install/launch on a slow hosted simulator can exceed the 120s default spawn
+// timeout (status=null); give simctl room.
+const simctl = (...simArgs) => run("xcrun", ["simctl", ...simArgs], { timeoutMs: 600_000 });
 // Source-tree entry: run-node.mjs auto-builds dist on first use (the raw
 // openclaw.mjs launcher requires a prebuilt dist/entry.js and fails here).
 // The first call pays the one-time TypeScript build; later calls reuse it.
@@ -91,6 +93,47 @@ const openclaw = (...cliArgs) =>
     timeoutMs: 600_000,
   }).stdout.trim();
 const axeRun = (...axeArgs) => run(axe, [...axeArgs, "--udid", sim], { timeoutMs: 90_000 });
+
+// AXe HID input can be interrupted on a slow hosted simulator ("Input stopped",
+// FBSimulatorHIDSessionError.interrupted). AXe's own advice is to re-read the
+// screen and retry, so wrap tap/gesture input with that retry.
+const transientAxe = (result) =>
+  /Input stopped|inputFailed|screen changed|screenChanged|refused|busy|timed out|Try again|inconsistent screen/i.test(
+    `${result.stderr || ""}${result.stdout || ""}`,
+  );
+
+function axeInput(...axeArgs) {
+  let last = "";
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const result = run(axe, [...axeArgs, "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
+    if (result.status === 0) return result;
+    last = `${result.stderr || ""}${result.stdout || ""}`;
+    if (!transientAxe(result) || attempt === 4) break;
+    run(axe, ["describe-ui", "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
+    run("sleep", ["2"], { allowFailure: true });
+  }
+  throw new Error(`axe ${axeArgs.slice(0, 4).join(" ")} failed:\n${last}`);
+}
+
+// type may have partially entered text before an interruption; clear the focused
+// field (Cmd+A then Backspace) before retrying so the text is not duplicated.
+function axeType(text) {
+  let last = "";
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (attempt > 0) {
+      run(axe, ["key-combo", "--modifiers", "227", "--key", "4", "--udid", sim], { allowFailure: true });
+      run(axe, ["key", "42", "--udid", sim], { allowFailure: true });
+      run("sleep", ["1"], { allowFailure: true });
+    }
+    const result = run(axe, ["type", text, "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
+    if (result.status === 0) return result;
+    last = `${result.stderr || ""}${result.stdout || ""}`;
+    if (!transientAxe(result) || attempt === 4) break;
+    run(axe, ["describe-ui", "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
+    run("sleep", ["2"], { allowFailure: true });
+  }
+  throw new Error(`axe type failed:\n${last}`);
+}
 
 function deviceBooted() {
   const out = run("xcrun", ["simctl", "list", "devices"], { timeoutMs: 30_000 }).stdout;
@@ -276,7 +319,7 @@ const waitForIdentifier = (identifier, totalMs = 60_000) =>
   waitFor((node) => nodeIdentifier(node) === identifier, `identifier ${identifier}`, totalMs);
 
 async function tapLabel(label, waitSeconds = 30) {
-  axeRun("tap", "--label", label, "--wait-timeout", String(waitSeconds));
+  axeInput("tap", "--label", label, "--wait-timeout", String(waitSeconds));
   await delay(700);
 }
 
@@ -326,11 +369,11 @@ async function stopRecording() {
 
 async function sendMessage(text) {
   await waitForIdentifier("chat-message-input");
-  axeRun("tap", "--id", "chat-message-input");
+  axeInput("tap", "--id", "chat-message-input");
   await delay(600);
-  axeRun("type", text);
+  axeType(text);
   await delay(600);
-  axeRun("tap", "--id", "chat-send-message");
+  axeInput("tap", "--id", "chat-send-message");
   note(`sent "${text}"`);
 }
 
@@ -353,9 +396,9 @@ async function pairThroughOnboarding(setupCode) {
     "setup code field",
     30_000,
   );
-  axeRun("tap", "--label", field.AXLabel);
+  axeInput("tap", "--label", field.AXLabel);
   await delay(600);
-  axeRun("type", setupCode);
+  axeType(setupCode);
   await delay(600);
   await tapLabel("Apply", 20);
   // "Go to Chat" can sit below the fold on the pairing success screen.
