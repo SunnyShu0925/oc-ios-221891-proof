@@ -92,8 +92,11 @@ jobs:
           set -euo pipefail
           tools="$RUNNER_TEMP/swift-tools"
           ./scripts/install-xcodegen.sh "$tools"
+          ./scripts/install-swift-tools.sh "$tools"
           echo "$tools" >> "$GITHUB_PATH"
           "$tools/xcodegen" --version
+          "$tools/swiftformat" --version
+          "$tools/swiftlint" version
 
       - name: Install pinned Watch Rust toolchain
         working-directory: openclaw
