@@ -378,6 +378,7 @@ async function sendMessage(text) {
 }
 
 async function pairThroughOnboarding(setupCode) {
+  note("launching app with reset-onboarding");
   simctl(
     "launch",
     "--terminate-running-process",
@@ -389,8 +390,11 @@ async function pairThroughOnboarding(setupCode) {
     "-AppleLocale",
     "en_US",
   );
+  note("app launched; tapping Continue");
   await tapLabel("Continue", 60);
+  note("tapped Continue");
   await tapLabel("Connect Manually", 30);
+  note("tapped Connect Manually");
   const field = await waitFor(
     (node) => (node.AXLabel ?? "").includes("Enter setup code"),
     "setup code field",
@@ -400,7 +404,9 @@ async function pairThroughOnboarding(setupCode) {
   await delay(600);
   axeType(setupCode);
   await delay(600);
+  note("setup code entered");
   await tapLabel("Apply", 20);
+  note("tapped Apply");
   // "Go to Chat" can sit below the fold on the pairing success screen.
   run(axe, ["gesture", "scroll-up", "--until-label", "Go to Chat", "--udid", sim], {
     allowFailure: true,
@@ -478,8 +484,11 @@ async function main() {
     .at(-1);
   if (!setupCode) throw new Error("could not create a setup code");
 
+  note("booting simulator");
   bootSim();
+  note("simulator booted; installing app");
   simctl("install", sim, appPath);
+  note("app installed");
   await pairThroughOnboarding(setupCode);
 
   // Reduce Motion must be off for the fade to be observable at all.
@@ -534,6 +543,25 @@ try {
   await main();
 } catch (error) {
   note(`FAILED: ${error.message}`);
+  // Dump diagnostics so we can see what screen the app was actually on.
+  try {
+    const ui = run(axe, ["describe-ui", "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
+    writeFileSync(path.join(outDir, "fail-describe-ui.json"), ui.stdout || ui.stderr || "(empty)");
+  } catch (_) {}
+  try {
+    run(axe, ["screenshot", "--udid", sim, "--output", path.join(outDir, "fail-screen.png")], {
+      timeoutMs: 30_000,
+      allowFailure: true,
+    });
+  } catch (_) {}
+  try {
+    const apps = run("xcrun", ["simctl", "list", "apps", sim], { timeoutMs: 30_000, allowFailure: true });
+    writeFileSync(path.join(outDir, "fail-installed-apps.txt"), apps.stdout || "");
+  } catch (_) {}
+  try {
+    const proc = run("xcrun", ["simctl", "spawn", sim, "launchctl", "list"], { timeoutMs: 30_000, allowFailure: true });
+    writeFileSync(path.join(outDir, "fail-launchctl.txt"), proc.stdout || "");
+  } catch (_) {}
   await stopRecording();
   mock?.kill("SIGTERM");
   gateway?.kill("SIGTERM");
