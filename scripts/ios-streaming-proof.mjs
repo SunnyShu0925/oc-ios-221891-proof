@@ -262,8 +262,11 @@ function screenshot(name) {
 }
 
 let recorder;
+let recorderMeta;
+const recordings = {};
 function startRecording(name) {
   const file = path.join(outDir, `${name}.mp4`);
+  recorderMeta = { name, file: path.basename(file), startedAt: Date.now() };
   recorder = spawn(axe, ["record-video", "--udid", sim, "--fps", "30", "--output", file], {
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -283,6 +286,11 @@ async function stopRecording() {
     child.once("close", resolve);
     setTimeout(resolve, 15_000).unref?.();
   });
+  if (recorderMeta) {
+    recorderMeta.stoppedAt = Date.now();
+    recordings[recorderMeta.name] = recorderMeta;
+    recorderMeta = undefined;
+  }
   await delay(600);
 }
 
@@ -343,6 +351,9 @@ async function driveScenario(index) {
   await sendMessage(`PROOF-SCENARIO-${scenarioId}`);
 
   // Wait for the critical burst, then sample inside the contrast window.
+  // The reveal catch-up caps a single-burst fade at ~0.4 s, so the first still
+  // is fired immediately on detection (poll + capture latency lands mid-fade);
+  // the later stills are same-arm settled controls. Videos carry the full window.
   let burstAt = null;
   const deadline = Date.now() + 90_000;
   for (;;) {
@@ -350,13 +361,13 @@ async function driveScenario(index) {
     burstAt = scenarios[String(scenarioId)]?.burstAt;
     if (burstAt) break;
     if (Date.now() > deadline) throw new Error(`scenario ${scenarioId}: burst never observed`);
-    await delay(120);
+    await delay(30);
   }
-  await stillAt(burstAt, 350, `scenario-${scenarioId}-${phase}-burst+350ms`);
-  await stillAt(burstAt, 700, `scenario-${scenarioId}-${phase}-burst+700ms`);
-  await stillAt(burstAt, 1050, `scenario-${scenarioId}-${phase}-burst+1050ms`);
+  screenshot(`scenario-${scenarioId}-${phase}-contrast`);
 
   if (scenarioId === 2) {
+    // Burst B (the heading) lands S2_HOLD_MS after burst A, inside the fade
+    // window; capture it the same immediate way.
     let secondBurstAt = null;
     const secondDeadline = Date.now() + 30_000;
     for (;;) {
@@ -364,9 +375,13 @@ async function driveScenario(index) {
       secondBurstAt = scenarios["2"]?.secondBurstAt;
       if (secondBurstAt) break;
       if (Date.now() > secondDeadline) throw new Error("scenario 2: second burst never observed");
-      await delay(120);
+      await delay(30);
     }
-    await stillAt(secondBurstAt, 300, `scenario-2-${phase}-heading+300ms`);
+    screenshot(`scenario-2-${phase}-heading-contrast`);
+    await stillAt(secondBurstAt, 250, `scenario-2-${phase}-heading+250ms`);
+  } else {
+    await stillAt(burstAt, 350, `scenario-${scenarioId}-${phase}-burst+350ms`);
+    await stillAt(burstAt, 1050, `scenario-${scenarioId}-${phase}-burst+1050ms`);
   }
 
   // Let the reply finish, hold a beat, then capture the settled transcript.
@@ -437,7 +452,11 @@ async function main() {
   writeFileSync(path.join(outDir, "proof-state.json"), JSON.stringify({ scenarios }, null, 2));
   writeFileSync(
     path.join(outDir, "meta.json"),
-    JSON.stringify({ phase, targetSha, bundleId, sim, mockPort, gatewayPort, scenarios }, null, 2),
+    JSON.stringify(
+      { phase, targetSha, bundleId, sim, mockPort, gatewayPort, scenarios, recordings },
+      null,
+      2,
+    ),
   );
   note("done");
 }

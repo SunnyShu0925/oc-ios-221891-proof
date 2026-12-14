@@ -73,9 +73,10 @@ const S2_PREAMBLE = [
 const S2_BURST_A =
   "more words so that only this growing tail is allowed to fade while each ancestor row stays fully readable the entire time it streams.\n" +
   "      - New deepest sibling row.\n";
-// Keep the hold shorter than the ~1 s fade backlog so burst B (the heading)
-// lands while the before build is still fading the deepest tail.
-const S2_HOLD_MS = 700;
+// The reveal catch-up caps a single-burst fade at ~0.4 s (maximumCatchUpDuration
+// in ChatStreamingReveal.swift), so the hold must stay well under that: burst B
+// (the heading) has to land while the before build is still fading the tail.
+const S2_HOLD_MS = 150;
 const S2_BURST_B =
   "\n## Nested rollout\n" +
   "Only the growing tail may fade; every ancestor row stays fully readable.\n";
