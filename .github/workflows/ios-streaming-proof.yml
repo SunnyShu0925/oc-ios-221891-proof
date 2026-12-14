@@ -227,7 +227,7 @@ jobs:
           comp_src = comp.read_text()
           if "func isTriviallyIdentical" not in comp_src:
               comp_src += (
-                  "\n// Proof-harness shim 4: isTriviallyIdentical definition is absent at this SHA.\n"
+                  "\n/// Proof-harness shim 4: isTriviallyIdentical definition is absent at this SHA.\n"
                   "extension Array where Element: Equatable {\n"
                   "    func isTriviallyIdentical(to other: [Element]) -> Bool {\n"
                   "        self == other\n"
