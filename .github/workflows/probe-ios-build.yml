@@ -109,6 +109,47 @@ jobs:
           rustup toolchain install "$watch_toolchain" --profile minimal --component rust-src
           rustup run "$watch_toolchain" rustc --version | tee "$RUNNER_TEMP/report/watch-rustc.txt"
 
+      - name: Apply Xcode 26 compile shim
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          # ChatMarkdownInlineFonts has `private lazy` members (upstream 5f29f422a91,
+          # predating the PR under proof). On Xcode 26.x that demotes the synthesized
+          # memberwise initializer to `private`, so its two call sites fail to compile.
+          # Upstream iOS CI runs on the self-hosted `xcode-27` label, so this file was
+          # never built on 26.x. Adding the explicit initializer restores the exact
+          # assignments the synthesized one performed. No rendering logic is touched.
+          python3 - <<'PY' | tee "$RUNNER_TEMP/report/shim.txt"
+          import pathlib, sys
+          path = pathlib.Path("apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift")
+          src = path.read_text()
+          anchor = "    let ink: Color?\n\n    #if os(iOS)\n    private lazy var strong"
+          shim = (
+              "    let ink: Color?\n\n"
+              "    // Proof-harness shim: explicit memberwise initializer so the Xcode 26.x\n"
+              "    // toolchains used by the hosted proof runner can build this file, where a\n"
+              "    // `private lazy` stored property demotes the synthesized initializer.\n"
+              "    init(base: Font, size: CGFloat, relativeTo: Font.TextStyle, isHeading: Bool, ink: Color?) {\n"
+              "        self.base = base\n"
+              "        self.size = size\n"
+              "        self.relativeTo = relativeTo\n"
+              "        self.isHeading = isHeading\n"
+              "        self.ink = ink\n"
+              "    }\n\n"
+              "    #if os(iOS)\n"
+              "    private lazy var strong"
+          )
+          if "init(base: Font, size: CGFloat, relativeTo: Font.TextStyle, isHeading: Bool, ink: Color?)" in src:
+              print("shim already present")
+              sys.exit(0)
+          if anchor not in src:
+              print("::error::shim anchor not found in ChatMarkdownRenderer.swift")
+              sys.exit(1)
+          path.write_text(src.replace(anchor, shim, 1))
+          print("shim applied to ChatMarkdownRenderer.swift")
+          PY
+          git -C . diff --stat -- apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift | tee -a "$RUNNER_TEMP/report/shim.txt"
+
       - name: Generate Xcode project
         working-directory: openclaw
         run: |
