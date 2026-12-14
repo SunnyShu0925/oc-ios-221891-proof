@@ -1,0 +1,332 @@
+name: ios-streaming-proof
+
+# iOS streaming list-reveal behavior proof (issue 221891 / openclaw PR 222034).
+# Builds the REAL shipped iOS app at a candidate SHA on a hosted macOS runner
+# (same recipe as the validated probe-ios-build workflow), pairs it with a real
+# local Gateway through the app's own onboarding, drives three streaming
+# scenarios with a scripted OpenAI Responses provider, and records video plus
+# timed stills inside the exact fade-contrast window.
+#
+# Dispatch twice for the before/after pair:
+#   before = 980502fd228e305da610896d82d350292ed29efb (PR base)
+#   after  = bbffcfcbebbb96f27028c34dce8e2d79bc04235b (PR head)
+#
+# Shims 1-3 are the validated hosted-Xcode compile shims; shim 4 restores the
+# isTriviallyIdentical definition that is absent from the tree at BOTH SHAs
+# (upstream iOS build breakage, unrelated to the PR). All are disclosed in the
+# uploaded shim.txt and none touch transcript streaming behavior.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: "Exact 40-char commit SHA of the openclaw candidate to build"
+        required: true
+        type: string
+      phase:
+        description: "Which arm of the before/after pair"
+        required: true
+        type: choice
+        options: [before, after]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-streaming-proof-${{ inputs.phase }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  proof:
+    name: ios proof ${{ inputs.phase }}
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Validate SHA
+        run: |
+          set -euo pipefail
+          if [[ ! "${{ inputs.target_sha }}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::target_sha must be a lowercase 40-character commit SHA"
+            exit 2
+          fi
+
+      - name: Checkout candidate at exact SHA
+        uses: actions/checkout@v4
+        with:
+          repository: SunnyShu0925/openclaw
+          ref: ${{ inputs.target_sha }}
+          path: openclaw
+          fetch-depth: 1
+
+      - name: Verify exact checkout
+        run: |
+          set -euo pipefail
+          test "$(git -C openclaw rev-parse HEAD)" = "${{ inputs.target_sha }}"
+          git -C openclaw log -1 --format='%H %s'
+
+      - name: Checkout proof harness
+        uses: actions/checkout@v4
+        with:
+          path: proof
+
+      - name: Report host capabilities
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/report"
+          {
+            echo "== sw_vers =="; sw_vers
+            echo "== installed Xcodes =="; ls -d /Applications/Xcode*.app || true
+            echo "== default xcodebuild =="; xcodebuild -version
+            echo "== iphonesimulator sdk =="; xcrun --sdk iphonesimulator --show-sdk-version
+            echo "== watchos sdk =="; xcrun --sdk watchos --show-sdk-version || true
+            echo "== watchsimulator sdk =="; xcrun --sdk watchsimulator --show-sdk-version || true
+            echo "== swift =="; swift --version
+            echo "== rust =="; (rustup --version; rustc --version) 2>&1 || true
+            echo "== node =="; node --version
+            echo "== pnpm =="; pnpm --version || true
+          } | tee "$RUNNER_TEMP/report/host.txt"
+          xcrun simctl list runtimes 2>&1 | tee "$RUNNER_TEMP/report/sim-runtimes.txt"
+          xcrun simctl list devices available 2>&1 | tee "$RUNNER_TEMP/report/sim-devices.txt"
+
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          newest="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          echo "Selecting $newest"
+          sudo xcode-select --switch "$newest"
+          xcodebuild -version | tee "$RUNNER_TEMP/report/xcodebuild-version.txt"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.15.0"
+
+      - name: Install workspace dependencies
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --prefer-offline --optional
+          pnpm --version
+
+      - name: Install iOS generator tooling
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/swift-tools"
+          ./scripts/install-xcodegen.sh "$tools"
+          ./scripts/install-swift-tools.sh "$tools"
+          echo "$tools" >> "$GITHUB_PATH"
+          "$tools/xcodegen" --version
+          "$tools/swiftformat" --version
+          "$tools/swiftlint" version
+
+      - name: Install pinned Watch Rust toolchain
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "::error::rustup not present on host"
+            exit 1
+          fi
+          watch_toolchain="$(awk -F '"' '/^channel =/ { print $2; exit }' apps/shared/OpenClawWatchRTC/rust-toolchain.toml)"
+          echo "watch_toolchain=$watch_toolchain"
+          rustup toolchain install "$watch_toolchain" --profile minimal --component rust-src
+          rustup run "$watch_toolchain" rustc --version | tee "$RUNNER_TEMP/report/watch-rustc.txt"
+
+      - name: Apply Xcode 26 compile shims
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$RUNNER_TEMP/report/shim.txt"
+          import pathlib, re, sys
+
+          # Shim 1: ChatMarkdownInlineFonts has `private lazy` members (upstream 5f29f422a91,
+          # predating the PR under proof). On Xcode 26.x that demotes the synthesized
+          # memberwise initializer to `private`, so its two call sites fail to compile.
+          # Upstream iOS CI runs on the self-hosted `xcode-27` label, so this file was
+          # never built on 26.x. Adding the explicit initializer restores the exact
+          # assignments the synthesized one performed. No rendering logic is touched.
+          path = pathlib.Path("apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift")
+          src = path.read_text()
+          anchor = "    let ink: Color?\n\n    #if os(iOS)\n    private lazy var strong"
+          shim = (
+              "    let ink: Color?\n\n"
+              "    init(base: Font, size: CGFloat, relativeTo: Font.TextStyle, isHeading: Bool, ink: Color?) {\n"
+              "        // Proof-harness shim: explicit memberwise initializer so the Xcode 26.x\n"
+              "        // toolchains used by the hosted proof runner can build this file, where a\n"
+              "        // `private lazy` stored property demotes the synthesized initializer.\n"
+              "        // Assignments are identical to the synthesized initializer.\n"
+              "        self.base = base\n"
+              "        self.size = size\n"
+              "        self.relativeTo = relativeTo\n"
+              "        self.isHeading = isHeading\n"
+              "        self.ink = ink\n"
+              "    }\n\n"
+              "    #if os(iOS)\n"
+              "    private lazy var strong"
+          )
+          if "init(base: Font, size: CGFloat, relativeTo: Font.TextStyle, isHeading: Bool, ink: Color?)" in src:
+              print("shim 1 already present")
+          elif anchor not in src:
+              print("::error::shim 1 anchor not found in ChatMarkdownRenderer.swift")
+              sys.exit(1)
+          else:
+              path.write_text(src.replace(anchor, shim, 1))
+              print("shim 1 applied to ChatMarkdownRenderer.swift")
+
+          # Shim 2: `axisBehavior` and `visibilityPriority` are iOS 27 SDK toolbar
+          # modifiers. They only run behind `#available(iOS 27.1, *)` guards, so on the
+          # iOS 26 simulator their branch is dead code either way. Dropping the
+          # modifiers keeps every reachable code path byte-identical while letting the
+          # Xcode 26 hosted runner compile the app chrome. Transcript rendering, which
+          # is what this proof demonstrates, is untouched.
+          dropped = [
+              "apps/ios/Sources/Design/ChatProTab.swift",
+              "apps/ios/Sources/Design/OpenClawProComponents.swift",
+          ]
+          modifier_pattern = re.compile(r"\s*\.(?:axisBehavior|visibilityPriority)\([^\n]*?\)")
+          for name in dropped:
+              target = pathlib.Path(name)
+              text = target.read_text()
+              pruned, count = modifier_pattern.subn("", text)
+              if count:
+                  target.write_text(pruned)
+                  print(f"shim 2: removed {count} iOS 27 toolbar modifier(s) from {name}")
+              else:
+                  print(f"shim 2: no iOS 27 toolbar modifiers left in {name}")
+
+          # Shim 3: `\.toolbarVerticalEdge` is an iOS 27 environment key used by two
+          # view modifiers that are themselves gated behind `@available(iOS 27.1, *)`.
+          # Their bodies still have to typecheck against the iOS 26 SDK, where the key
+          # does not exist. Substituting a nil-valued stored property keeps the
+          # modifiers unreachable, exactly as they already are on iOS 26.
+          env_source = "apps/ios/Sources/Design/OpenClawProComponents.swift"
+          env_target = pathlib.Path(env_source)
+          env_text = env_target.read_text()
+          env_pattern = re.compile(r"    @Environment\(\\\.toolbarVerticalEdge\) private var verticalEdge")
+          env_stub = "    private var verticalEdge: Edge?"
+          env_pruned, env_count = env_pattern.subn(env_stub, env_text)
+          if env_count:
+              env_target.write_text(env_pruned)
+              print(f"shim 3: stubbed {env_count} toolbarVerticalEdge environment key(s) in {env_source}")
+          else:
+              print(f"shim 3: no toolbarVerticalEdge environment key left in {env_source}")
+
+          # Shim 4: RootSidebarModel.swift calls isTriviallyIdentical(to:), whose
+          # definition is absent from the tree at this SHA (upstream iOS build
+          # breakage present in BOTH proof arms). Conservative full-equality
+          # semantics: skip reassignment only when the rosters are truly equal.
+          # Sidebar roster bookkeeping only; transcript streaming is untouched.
+          comp = pathlib.Path("apps/ios/Sources/Design/OpenClawProComponents.swift")
+          comp_src = comp.read_text()
+          if "func isTriviallyIdentical" not in comp_src:
+              comp_src += (
+                  "\n// Proof-harness shim 4: isTriviallyIdentical definition is absent at this SHA.\n"
+                  "extension Array where Element: Equatable {\n"
+                  "    func isTriviallyIdentical(to other: [Element]) -> Bool {\n"
+                  "        self == other\n"
+                  "    }\n"
+                  "}\n"
+                  "\n"
+                  "extension Dictionary where Value: Equatable {\n"
+                  "    func isTriviallyIdentical(to other: [Key: Value]) -> Bool {\n"
+                  "        self == other\n"
+                  "    }\n"
+                  "}\n"
+              )
+              comp.write_text(comp_src)
+              print("shim 4: added isTriviallyIdentical to OpenClawProComponents.swift")
+          else:
+              print("shim 4 already present")
+          PY
+          git -C . diff --stat -- apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift \
+            apps/ios/Sources/Design/ChatProTab.swift \
+            apps/ios/Sources/Design/OpenClawProComponents.swift | tee -a "$RUNNER_TEMP/report/shim.txt"
+          echo "--- full shim diff ---" | tee -a "$RUNNER_TEMP/report/shim.txt"
+          git -C . diff -- apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift \
+            apps/ios/Sources/Design/ChatProTab.swift \
+            apps/ios/Sources/Design/OpenClawProComponents.swift | tee -a "$RUNNER_TEMP/report/shim.txt"
+
+      - name: Lint shimmed files
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          swiftformat --lint --config config/swiftformat \
+            apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift \
+            apps/ios/Sources/Design/ChatProTab.swift \
+            apps/ios/Sources/Design/OpenClawProComponents.swift 2>&1 | tee "$RUNNER_TEMP/report/swiftformat-lint.txt"
+
+      - name: Generate Xcode project
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          pnpm ios:gen
+          test -d apps/ios/OpenClaw.xcodeproj
+          xcodebuild -project apps/ios/OpenClaw.xcodeproj -list | tee "$RUNNER_TEMP/report/xcodebuild-list.txt"
+
+      - name: Build app for iOS Simulator
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          xcodebuild \
+            -project apps/ios/OpenClaw.xcodeproj \
+            -scheme OpenClaw \
+            -configuration Debug \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            build 2>&1 | tee "$RUNNER_TEMP/report/xcodebuild.log" | tail -60
+          app="$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/OpenClaw.app"
+          test -d "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | tee "$RUNNER_TEMP/report/bundle-id.txt"
+          du -sh "$app" | tee "$RUNNER_TEMP/report/app-size.txt"
+
+      - name: Install AXe (simulator UI automation)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/axe.tar.gz" \
+            https://github.com/cameroncooke/AXe/releases/download/v2.3.0/AXe-macOS-v2.3.0-universal.tar.gz
+          mkdir -p "$RUNNER_TEMP/axe-dist"
+          tar -xzf "$RUNNER_TEMP/axe.tar.gz" -C "$RUNNER_TEMP/axe-dist"
+          axe_bin="$(find "$RUNNER_TEMP/axe-dist" -type f -name axe -perm +111 | head -1)"
+          test -n "$axe_bin"
+          echo "AXE_BIN=$axe_bin" >> "$GITHUB_ENV"
+          "$axe_bin" --version
+
+      - name: Drive proof scenarios on the simulator
+        timeout-minutes: 35
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -o pipefail
+          node proof/scripts/ios-streaming-proof.mjs \
+            --phase "${{ inputs.phase }}" \
+            --app "$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/OpenClaw.app" \
+            --repo "$GITHUB_WORKSPACE/openclaw" \
+            --mock "$GITHUB_WORKSPACE/proof/scripts/ios-streaming-proof-mock.mjs" \
+            --axe "$AXE_BIN" \
+            --out "$RUNNER_TEMP/proof-out" \
+            2>&1 | tee "$RUNNER_TEMP/report/driver-console.log" | tail -80
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: Upload proof artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-streaming-proof-${{ inputs.phase }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/report
+            ${{ runner.temp }}/proof-out
+          if-no-files-found: warn
+          retention-days: 14
