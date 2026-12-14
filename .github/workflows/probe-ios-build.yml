@@ -177,17 +177,13 @@ jobs:
           # Shim 3: `\.toolbarVerticalEdge` is an iOS 27 environment key used by two
           # view modifiers that are themselves gated behind `@available(iOS 27.1, *)`.
           # Their bodies still have to typecheck against the iOS 26 SDK, where the key
-          # does not exist. Substituting a nil-valued stub keeps the modifiers
-          # unreachable, exactly as they already are on iOS 26.
+          # does not exist. Substituting a nil-valued stored property keeps the
+          # modifiers unreachable, exactly as they already are on iOS 26.
           env_source = "apps/ios/Sources/Design/OpenClawProComponents.swift"
           env_target = pathlib.Path(env_source)
           env_text = env_target.read_text()
           env_pattern = re.compile(r"    @Environment\(\\\.toolbarVerticalEdge\) private var verticalEdge")
-          env_stub = (
-              "    private var verticalEdge: Edge? {\n"
-              "        nil\n"
-              "    }"
-          )
+          env_stub = "    private var verticalEdge: Edge?"
           env_pruned, env_count = env_pattern.subn(env_stub, env_text)
           if env_count:
               env_target.write_text(env_pruned)
@@ -202,6 +198,15 @@ jobs:
           git -C . diff -- apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift \
             apps/ios/Sources/Design/ChatProTab.swift \
             apps/ios/Sources/Design/OpenClawProComponents.swift | tee -a "$RUNNER_TEMP/report/shim.txt"
+
+      - name: Lint shimmed files
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          swiftformat --lint --config config/swiftformat \
+            apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatMarkdownRenderer.swift \
+            apps/ios/Sources/Design/ChatProTab.swift \
+            apps/ios/Sources/Design/OpenClawProComponents.swift 2>&1 | tee "$RUNNER_TEMP/report/swiftformat-lint.txt"
 
       - name: Generate Xcode project
         working-directory: openclaw
