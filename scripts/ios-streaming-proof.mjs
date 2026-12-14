@@ -137,7 +137,7 @@ function keyBackspaces(count) {
 // unreliable on the hosted simulator (r14: the retry appended a second full copy
 // after the truncated first one), so delete by length with repeated Backspace
 // and keep Cmd+A only as a belt-and-braces finisher.
-function axeType(text) {
+function axeType(text, { retryRefused = true } = {}) {
   let last = "";
   for (let attempt = 0; attempt < 5; attempt += 1) {
     if (attempt > 0) {
@@ -150,6 +150,10 @@ function axeType(text) {
     if (result.status === 0) return result;
     last = `${result.stderr || ""}${result.stdout || ""}`;
     if (!transientAxe(result) || attempt === 4) break;
+    // A refusal usually means the field lost focus; clearing text cannot fix
+    // that. Callers that can re-tap the field opt out so the refusal bounces
+    // back immediately instead of burning five blind 90s retries (r16: 9 min).
+    if (!retryRefused && /input was refused|No input was sent/i.test(last)) break;
     run(axe, ["describe-ui", "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
     run("sleep", ["2"], { allowFailure: true });
   }
@@ -469,7 +473,7 @@ function tapNode(node, fallbackLabel) {
 // land late or be dropped, so re-reading the screen and re-tapping is the only
 // reliable way forward, and it removes the minute-long blind `--wait-timeout`
 // stalls that dominated the earlier runs.
-async function pairThroughOnboarding(setupCode) {
+async function pairThroughOnboarding(makeSetupCode) {
   note("launching app with reset-onboarding");
   simctl(
     "launch",
@@ -493,6 +497,12 @@ async function pairThroughOnboarding(setupCode) {
   let typedCode = false;
   let applyTaps = 0;
   let codeRetypes = 0;
+  // Setup codes carry a 10-minute expiry (DEVICE_BOOTSTRAP_TOKEN_TTL_MS) and
+  // the iOS decoder rejects expired payloads with the generic "Setup code not
+  // recognized" error. r16 issued the code before the sim boot and applied it
+  // 11.5 min later: the field held the exact code yet the app rightly refused
+  // it. Issue a fresh code at the start of every entry attempt instead.
+  let setupCode = "";
   // r15: HID refused every tap on the (empty, enabled) code field with "The
   // input was refused. No input was sent." -- a new error class that matched
   // neither staleTree nor occludedTap and killed the run. Recover by dismissing
@@ -739,7 +749,8 @@ async function pairThroughOnboarding(setupCode) {
           );
         }
         codeRetypes += 1;
-        note(`setup code field found (entry attempt ${codeRetypes})`);
+        setupCode = makeSetupCode();
+        note(`setup code field found (entry attempt ${codeRetypes}); issued fresh code`);
         try {
           tapNode(codeField, codeField.AXLabel);
           refusedTaps = 0;
@@ -761,8 +772,22 @@ async function pairThroughOnboarding(setupCode) {
           continue;
         }
         await delay(800);
-        clearCodeField();
-        axeType(setupCode);
+        try {
+          clearCodeField();
+          axeType(setupCode, { retryRefused: false });
+        } catch (error) {
+          if (refusedInput(error)) {
+            // r16: after a rejection the field can lose focus, and axeType's
+            // internal retries only clear text -- they never re-tap. Bounce
+            // back to the loop, which re-reads, re-taps the field (restoring
+            // focus), and issues a fresh code.
+            if (refusedTaps >= 12) throw error;
+            recoverFromRefusal("code field");
+            await delay(1_000);
+            continue;
+          }
+          throw error;
+        }
         await delay(800);
         // Verify what the field actually holds before letting Apply run: r14
         // died because a truncated first copy plus a full second copy sat in
@@ -880,16 +905,22 @@ async function main() {
   configureProfile();
   await startMock();
   await startGateway();
-  const setupCode = openclaw("qr", "--setup-code-only", "--url", `ws://127.0.0.1:${gatewayPort}`)
-    .split("\n")
-    .at(-1);
-  if (!setupCode) throw new Error("could not create a setup code");
+  const makeSetupCode = () => {
+    const code = openclaw("qr", "--setup-code-only", "--url", `ws://127.0.0.1:${gatewayPort}`)
+      .split("\n")
+      .at(-1);
+    if (!code) throw new Error("could not create a setup code");
+    return code;
+  };
+  // Warm the run-node dist build here (in parallel with the sim boot); the
+  // code itself is discarded because it would expire before entry completes.
+  makeSetupCode();
 
   waitForSimBoot();
   note("simulator booted; installing app");
   simctl("install", sim, appPath);
   note("app installed");
-  await pairThroughOnboarding(setupCode);
+  await pairThroughOnboarding(makeSetupCode);
 
   // Reduce Motion must be off for the fade to be observable at all.
   run(
