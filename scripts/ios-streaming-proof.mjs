@@ -524,7 +524,10 @@ async function pairThroughOnboarding(makeSetupCode) {
   note("app launched; driving onboarding");
   const launchAt = Date.now();
 
-  const deadline = Date.now() + 300_000;
+  // r16 measured 7.5 min from launch to a verified setup code on the hosted
+  // simulator (paste retries included), so a 5-min cap would kill pairing
+  // mid-progress. 10 min base, extended once the code is verified.
+  let deadline = Date.now() + 600_000;
   const lastTap = new Map();
   const staleStreaks = new Map();
   let lastScreenDump = 0;
@@ -939,6 +942,9 @@ async function pairThroughOnboarding(makeSetupCode) {
         if (entered === setupCode) {
           typedCode = true;
           applyTaps = 0;
+          // Guarantee room for Apply -> Connect -> gateway connect even when
+          // code entry consumed most of the base budget.
+          deadline = Math.max(deadline, Date.now() + 180_000);
           note("setup code entered and verified");
         } else {
           typedCode = false;
