@@ -70,6 +70,7 @@ function run(command, commandArgs, options = {}) {
     encoding: "utf8",
     cwd: options.cwd ?? repoRoot,
     env: process.env,
+    input: options.input,
     maxBuffer: 64 * 1024 * 1024,
     timeout: options.timeoutMs ?? 120_000,
   });
@@ -103,9 +104,23 @@ const axeRun = (...axeArgs) => run(axe, [...axeArgs, "--udid", sim], { timeoutMs
 // FBSimulatorHIDSessionError.interrupted). AXe's own advice is to re-read the
 // screen and retry, so wrap tap/gesture input with that retry.
 const transientAxe = (result) =>
-  /Input stopped|inputFailed|screen changed|screenChanged|refused|busy|timed out|Try again|inconsistent screen|Nothing accessible is at the matched element|tap point|Scroll the element into view/i.test(
+  /Input stopped|inputFailed|screen changed|screenChanged|refused|busy|timed out|Try again|inconsistent screen|Nothing accessible is at the matched element|tap point|Scroll the element into view|quarantined/i.test(
     `${result.stderr || ""}${result.stdout || ""}`,
   );
+
+// AXe v2.3 quarantines a device's HID channel after repeated interrupted input,
+// and then refuses every event until the quarantine file is deleted. The error
+// names the exact file, so remove that one and retry instead of dying: on a
+// hosted runner the interruption that trips it is transient simulator slowness.
+function unquarantine(error) {
+  const message = String(error?.message ?? error);
+  const match = /(\/\S*?\.sock\.quarantine\.json)/.exec(message);
+  if (!match) return false;
+  const removed = run("rm", ["-f", match[1]], { allowFailure: true });
+  note(`cleared AXe input quarantine (${match[1]}); retrying`);
+  return removed.status === 0;
+}
+const quarantined = (error) => /Device input is quarantined/i.test(String(error?.message ?? error));
 
 function axeInput(...axeArgs) {
   let last = "";
@@ -132,32 +147,29 @@ function keyBackspaces(count) {
   }
 }
 
-// type may have partially entered text before an interruption; clear the focused
-// field before retrying so the text is not duplicated. Cmd+A select-all proved
-// unreliable on the hosted simulator (r14: the retry appended a second full copy
-// after the truncated first one), so delete by length with repeated Backspace
-// and keep Cmd+A only as a belt-and-braces finisher.
-function axeType(text, { retryRefused = true } = {}) {
-  let last = "";
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    if (attempt > 0) {
-      keyBackspaces(text.length * 2 + 20);
-      run(axe, ["key-combo", "--modifiers", "227", "--key", "4", "--udid", sim], { allowFailure: true });
-      run(axe, ["key", "42", "--udid", sim], { allowFailure: true });
-      run("sleep", ["1"], { allowFailure: true });
-    }
-    const result = run(axe, ["type", text, "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
-    if (result.status === 0) return result;
-    last = `${result.stderr || ""}${result.stdout || ""}`;
-    if (!transientAxe(result) || attempt === 4) break;
-    // A refusal usually means the field lost focus; clearing text cannot fix
-    // that. Callers that can re-tap the field opt out so the refusal bounces
-    // back immediately instead of burning five blind 90s retries (r16: 9 min).
-    if (!retryRefused && /input was refused|No input was sent/i.test(last)) break;
-    run(axe, ["describe-ui", "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
-    run("sleep", ["2"], { allowFailure: true });
+// A setup code is several hundred characters. Sending it as individual HID key
+// events took minutes on a hosted simulator and lost the field part-way through
+// every time (r13: four attempts, each stopping after a few characters, then
+// AXe quarantined the device). Stage the whole string in the simulator clipboard
+// and paste it with one Cmd+V instead: one HID event, no per-character drift.
+function pasteIntoFocusedField(text) {
+  const copied = run(axe, ["clipboard", "copy", "--stdin", "--udid", sim], {
+    timeoutMs: 90_000,
+    allowFailure: true,
+    input: text,
+  });
+  if (copied.status !== 0) {
+    throw new Error(`axe clipboard copy failed:\n${copied.stderr || copied.stdout}`);
   }
-  throw new Error(`axe type failed:\n${last}`);
+  // HID usage: 227 = Left GUI (Cmd), 25 = V.
+  const pasted = run(axe, ["key-combo", "--modifiers", "227", "--key", "25", "--udid", sim], {
+    timeoutMs: 90_000,
+    allowFailure: true,
+  });
+  if (pasted.status !== 0) {
+    throw new Error(`axe paste failed:\n${pasted.stderr || pasted.stdout}`);
+  }
+  run("sleep", ["1"], { allowFailure: true });
 }
 
 function deviceBooted() {
@@ -451,7 +463,7 @@ async function tapWhenStable(identifier, totalMs = 30_000) {
 async function sendMessage(text) {
   await tapWhenStable("chat-message-input");
   await delay(600);
-  axeType(text);
+  pasteIntoFocusedField(text);
   await delay(600);
   axeInput("tap", "--id", "chat-send-message");
   note(`sent "${text}"`);
@@ -599,6 +611,10 @@ async function pairThroughOnboarding(makeSetupCode) {
       inputStops = 0;
       return true;
     } catch (error) {
+      if (quarantined(error) && unquarantine(error)) {
+        lastTap.delete(key);
+        return false;
+      }
       if (staleTree(error)) {
         note(`tap on ${key} raced a screen change; re-reading`);
         lastTap.delete(key);
@@ -776,6 +792,10 @@ async function pairThroughOnboarding(makeSetupCode) {
           tapNode(codeField, codeField.AXLabel);
           refusedTaps = 0;
         } catch (error) {
+          if (quarantined(error) && unquarantine(error)) {
+            await delay(2_000);
+            continue;
+          }
           if (staleTree(error)) {
             note("code field vanished before tap; re-reading");
             await delay(1_000);
@@ -801,13 +821,16 @@ async function pairThroughOnboarding(makeSetupCode) {
         await delay(800);
         try {
           clearCodeField();
-          axeType(setupCode, { retryRefused: false });
+          pasteIntoFocusedField(setupCode);
         } catch (error) {
+          if (quarantined(error) && unquarantine(error)) {
+            await delay(2_000);
+            continue;
+          }
           if (refusedInput(error)) {
-            // r16: after a rejection the field can lose focus, and axeType's
-            // internal retries only clear text -- they never re-tap. Bounce
-            // back to the loop, which re-reads, re-taps the field (restoring
-            // focus), and issues a fresh code.
+            // r16: after a rejection the field can lose focus, and paste cannot
+            // restore it. Bounce back to the loop, which re-reads, re-taps the
+            // field (restoring focus), and issues a fresh code.
             if (refusedTaps >= 12) throw error;
             recoverFromRefusal("code field");
             await delay(1_000);
