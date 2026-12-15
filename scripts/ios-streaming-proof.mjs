@@ -163,26 +163,35 @@ function keyBackspaces(count) {
 // AXe quarantined the device). Stage the whole string in the simulator clipboard
 // and paste it with one Cmd+V instead: one HID event, no per-character drift.
 function pasteIntoFocusedField(text) {
-  let copied = run(axe, ["clipboard", "copy", "--stdin", "--udid", sim], {
-    timeoutMs: 90_000,
-    allowFailure: true,
-    input: text,
-  });
-  if (copied.status !== 0) {
-    // r15: AXe's public clipboard helper died on the hosted simulator (exit
-    // 64, output suppressed) and refused to replay. simctl pbcopy writes the
-    // simulator pasteboard directly without that helper, so fall back to it.
-    note("axe clipboard copy failed; falling back to simctl pbcopy");
-    copied = run("xcrun", ["simctl", "pbcopy", sim], {
+  // Both clipboard helpers can time out under load (record-video + a busy
+  // gateway). Retry the axe->simctl pair a few times before giving up.
+  let copied;
+  let lastCopy;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    copied = run(axe, ["clipboard", "copy", "--stdin", "--udid", sim], {
       timeoutMs: 90_000,
       allowFailure: true,
       input: text,
     });
     if (copied.status !== 0) {
-      throw new Error(
-        `clipboard staging failed (axe and simctl pbcopy):\n${copied.stderr || copied.stdout}`,
-      );
+      // r15: AXe's public clipboard helper died on the hosted simulator (exit
+      // 64, output suppressed) and refused to replay. simctl pbcopy writes the
+      // simulator pasteboard directly without that helper, so fall back to it.
+      if (attempt === 0) note("axe clipboard copy failed; falling back to simctl pbcopy");
+      copied = run("xcrun", ["simctl", "pbcopy", sim], {
+        timeoutMs: 90_000,
+        allowFailure: true,
+        input: text,
+      });
     }
+    if (copied.status === 0) break;
+    lastCopy = copied;
+    run("sleep", ["2"], { allowFailure: true });
+  }
+  if (copied.status !== 0) {
+    throw new Error(
+      `clipboard staging failed (axe and simctl pbcopy):\n${lastCopy?.stderr || lastCopy?.stdout}`,
+    );
   }
   // HID usage: 227 = Left GUI (Cmd), 25 = V. Use axeInput so a "refused" /
   // "Input stopped" result is retried with a UI re-read: the record-video child
@@ -508,7 +517,7 @@ async function sendMessage(text) {
       return;
     } catch (error) {
       lastError = error;
-      if (!/refused|No input was sent|Input stopped|quarantined/i.test(String(error?.message ?? error))) {
+      if (!/refused|No input was sent|Input stopped|quarantined|clipboard staging failed|timed out/i.test(String(error?.message ?? error))) {
         throw error;
       }
       if (unquarantine(error)) continue;
