@@ -184,14 +184,10 @@ function pasteIntoFocusedField(text) {
       );
     }
   }
-  // HID usage: 227 = Left GUI (Cmd), 25 = V.
-  const pasted = run(axe, ["key-combo", "--modifiers", "227", "--key", "25", "--udid", sim], {
-    timeoutMs: 90_000,
-    allowFailure: true,
-  });
-  if (pasted.status !== 0) {
-    throw new Error(`axe paste failed:\n${pasted.stderr || pasted.stdout}`);
-  }
+  // HID usage: 227 = Left GUI (Cmd), 25 = V. Use axeInput so a "refused" /
+  // "Input stopped" result is retried with a UI re-read: the record-video child
+  // shares the simulator HID channel and can refuse a one-shot key-combo.
+  axeInput("key-combo", "--modifiers", "227", "--key", "25");
   run("sleep", ["1"], { allowFailure: true });
 }
 
@@ -484,12 +480,31 @@ async function tapWhenStable(identifier, totalMs = 30_000) {
 }
 
 async function sendMessage(text) {
-  await tapWhenStable("chat-message-input");
-  await delay(600);
-  pasteIntoFocusedField(text);
-  await delay(600);
-  axeInput("tap", "--id", "chat-send-message");
-  note(`sent "${text}"`);
+  // record-video shares the simulator HID channel with these input calls and can
+  // refuse them ("The input was refused. No input was sent."). Retry the whole
+  // sequence with a short backoff; axeInput already retries each individual
+  // call, this outer loop covers a refusal that survives one full attempt.
+  let lastError;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      await tapWhenStable("chat-message-input");
+      await delay(600);
+      pasteIntoFocusedField(text);
+      await delay(600);
+      axeInput("tap", "--id", "chat-send-message");
+      note(`sent "${text}" (attempt ${attempt + 1})`);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!/refused|No input was sent|Input stopped|quarantined/i.test(String(error?.message ?? error))) {
+        throw error;
+      }
+      if (unquarantine(error)) continue;
+      note(`sendMessage input refused (attempt ${attempt + 1}); backing off`);
+      run("sleep", ["3"], { allowFailure: true });
+    }
+  }
+  throw lastError;
 }
 
 function tapNode(node, fallbackLabel) {
