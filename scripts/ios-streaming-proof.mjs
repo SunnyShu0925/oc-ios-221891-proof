@@ -526,6 +526,8 @@ async function pairThroughOnboarding(makeSetupCode) {
 
   const deadline = Date.now() + 300_000;
   const lastTap = new Map();
+  const staleStreaks = new Map();
+  let lastScreenDump = 0;
   // typedCode means "the field verifiably holds exactly the setup code", not
   // "a type command was sent" (r14 latched it on send and never recovered from
   // a corrupted value).
@@ -632,6 +634,7 @@ async function pairThroughOnboarding(makeSetupCode) {
       note(`tapped ${key} (${target})`);
       refusedTaps = 0;
       inputStops = 0;
+      staleStreaks.delete(key);
       return true;
     } catch (error) {
       if (quarantined(error) && unquarantine(error)) {
@@ -639,6 +642,31 @@ async function pairThroughOnboarding(makeSetupCode) {
         return false;
       }
       if (staleTree(error)) {
+        const streak = (staleStreaks.get(key) ?? 0) + 1;
+        staleStreaks.set(key, streak);
+        // r16: label-matched taps on Connect raced a screen change every ~3s
+        // for 20 minutes without a single HID event landing (gateway.log saw
+        // no connection attempt). After a few stale reads, tap the centre of
+        // the node's frame by coordinates: no label re-match inside AXe, so a
+        // late tree update cannot swallow the tap.
+        const frame = node?.frame;
+        if (streak >= 4 && frame && frame.width > 0 && frame.height > 0) {
+          const x = Math.round(frame.x + frame.width / 2);
+          const y = Math.round(frame.y + frame.height / 2);
+          note(`tap on ${key} stale ${streak}x; coordinate tap at (${x}, ${y})`);
+          try {
+            axeInput("tap", "-x", String(x), "-y", String(y));
+            note(`coordinate tap on ${key} landed`);
+            staleStreaks.delete(key);
+            refusedTaps = 0;
+            inputStops = 0;
+            return true;
+          } catch (coordError) {
+            note(`coordinate tap on ${key} failed; re-reading: ${String(coordError?.message ?? coordError).slice(0, 120)}`);
+            lastTap.delete(key);
+            return false;
+          }
+        }
         note(`tap on ${key} raced a screen change; re-reading`);
         lastTap.delete(key);
         return false;
@@ -673,6 +701,26 @@ async function pairThroughOnboarding(makeSetupCode) {
       nodes = describeUi();
     } catch {
       nodes = [];
+    }
+
+    // r16: every wizard branch below `continue`s before the bottom deadline
+    // check, so a persistently racing tap looped 20 minutes past the deadline
+    // until the CI step timeout killed it. Enforce the deadline at the top of
+    // the loop and record what is actually on screen when it fires.
+    if (Date.now() > deadline) {
+      const labels = [
+        ...new Set(nodes.map((node) => (node.AXLabel ?? "").trim()).filter(Boolean)),
+      ];
+      throw new Error(
+        `onboarding never reached chat (loop deadline); on screen: ${labels.slice(0, 40).join(" | ") || "(no labels)"}`,
+      );
+    }
+    if (Date.now() - lastScreenDump > 30_000) {
+      lastScreenDump = Date.now();
+      const labels = [
+        ...new Set(nodes.map((node) => (node.AXLabel ?? "").trim()).filter(Boolean)),
+      ];
+      note(`onboarding screen: ${labels.slice(0, 25).join(" | ") || "(no labels)"}`);
     }
 
     const hasLabel = (label) => nodes.some(labelMatch(label));
