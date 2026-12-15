@@ -506,7 +506,7 @@ async function sendMessage(text) {
   // sequence with a short backoff; axeInput already retries each individual
   // call, this outer loop covers a refusal that survives one full attempt.
   let lastError;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
     try {
       await tapWhenStable("chat-message-input");
       await delay(600);
@@ -517,12 +517,16 @@ async function sendMessage(text) {
       return;
     } catch (error) {
       lastError = error;
-      if (!/refused|No input was sent|Input stopped|quarantined|clipboard staging failed|timed out/i.test(String(error?.message ?? error))) {
+      // r19: the composer tap also died as an axe failure with EMPTY output
+      // ("axe tap --id chat-message-input failed:\n") after axeInput burned
+      // its 5 internal retries, and as stale/occluded reads. All of those are
+      // transient HID contention with record-video, so retry them too.
+      if (!/refused|No input was sent|Input stopped|quarantined|clipboard staging failed|timed out|No accessibility element matched|Nothing accessible|tap point|failed:\s*$/i.test(String(error?.message ?? error))) {
         throw error;
       }
       if (unquarantine(error)) continue;
       note(`sendMessage input refused (attempt ${attempt + 1}); backing off`);
-      run("sleep", ["3"], { allowFailure: true });
+      run("sleep", ["5"], { allowFailure: true });
     }
   }
   throw lastError;
@@ -588,8 +592,9 @@ async function pairThroughOnboarding(makeSetupCode) {
 
   // r16 measured 7.5 min from launch to a verified setup code on the hosted
   // simulator (paste retries included), so a 5-min cap would kill pairing
-  // mid-progress. 10 min base, extended once the code is verified.
-  let deadline = Date.now() + 600_000;
+  // mid-progress. r19: eight HID-refused entry attempts can need ~12 min, so
+  // the base budget is 12 min, extended once the code is verified.
+  let deadline = Date.now() + 720_000;
   const lastTap = new Map();
   const staleStreaks = new Map();
   let lastScreenDump = 0;
@@ -929,7 +934,9 @@ async function pairThroughOnboarding(makeSetupCode) {
     if (codeField) {
       const currentValue = String(codeField.AXValue ?? "");
       if (!typedCode || currentValue !== setupCode) {
-        if (codeRetypes >= 4) {
+        // r19: four attempts all died on HID refusals before the paste could
+        // land; eight gives the refusal-recovery cycles room to succeed.
+        if (codeRetypes >= 8) {
           throw new Error(
             `setup code never stuck in the field (reads: ${currentValue.slice(0, 80)})`,
           );
@@ -953,7 +960,7 @@ async function pairThroughOnboarding(makeSetupCode) {
           if (refusedInput(error)) {
             if (refusedTaps >= 12) throw error;
             recoverFromRefusal("code field");
-            await delay(1_000);
+            await delay(3_000);
             continue;
           }
           if (stoppedInput(error)) {
@@ -974,6 +981,12 @@ async function pairThroughOnboarding(makeSetupCode) {
         await delay(800);
         try {
           clearCodeField();
+          // r19: the select-all/backspace HID events in clearCodeField can
+          // drop focus on a flaky hosted simulator, so the paste landed
+          // nowhere and the field kept reading its placeholder. Re-tap the
+          // field to restore focus before the single paste event.
+          tapNode(codeField, codeField.AXLabel);
+          await delay(400);
           pasteIntoFocusedField(setupCode);
         } catch (error) {
           if (quarantined(error) && unquarantine(error)) {
@@ -986,7 +999,7 @@ async function pairThroughOnboarding(makeSetupCode) {
             // field (restoring focus), and issues a fresh code.
             if (refusedTaps >= 12) throw error;
             recoverFromRefusal("code field");
-            await delay(1_000);
+            await delay(3_000);
             continue;
           }
           if (stoppedInput(error)) {
@@ -1167,7 +1180,25 @@ async function main() {
     "-AppleLocale",
     "en_US",
   );
-  await waitForIdentifier("chat-message-input");
+  // r19: on a loaded hosted runner the composer can take >60 s to appear after
+  // the relaunch (slow state restore). Give it 3 min, and relaunch once more
+  // before giving up.
+  try {
+    await waitForIdentifier("chat-message-input", 180_000);
+  } catch {
+    note("composer not visible 3 min after relaunch; relaunching app once");
+    simctl(
+      "launch",
+      "--terminate-running-process",
+      sim,
+      bundleId,
+      "-AppleLanguages",
+      "(en)",
+      "-AppleLocale",
+      "en_US",
+    );
+    await waitForIdentifier("chat-message-input", 180_000);
+  }
   // Same trap as in onboarding: the composer is in the tree before the gateway
   // link is live, so wait until the disconnected placeholder is gone.
   const connectedDeadline = Date.now() + 120_000;
