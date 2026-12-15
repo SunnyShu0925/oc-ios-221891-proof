@@ -163,13 +163,26 @@ function keyBackspaces(count) {
 // AXe quarantined the device). Stage the whole string in the simulator clipboard
 // and paste it with one Cmd+V instead: one HID event, no per-character drift.
 function pasteIntoFocusedField(text) {
-  const copied = run(axe, ["clipboard", "copy", "--stdin", "--udid", sim], {
+  let copied = run(axe, ["clipboard", "copy", "--stdin", "--udid", sim], {
     timeoutMs: 90_000,
     allowFailure: true,
     input: text,
   });
   if (copied.status !== 0) {
-    throw new Error(`axe clipboard copy failed:\n${copied.stderr || copied.stdout}`);
+    // r15: AXe's public clipboard helper died on the hosted simulator (exit
+    // 64, output suppressed) and refused to replay. simctl pbcopy writes the
+    // simulator pasteboard directly without that helper, so fall back to it.
+    note("axe clipboard copy failed; falling back to simctl pbcopy");
+    copied = run("xcrun", ["simctl", "pbcopy", sim], {
+      timeoutMs: 90_000,
+      allowFailure: true,
+      input: text,
+    });
+    if (copied.status !== 0) {
+      throw new Error(
+        `clipboard staging failed (axe and simctl pbcopy):\n${copied.stderr || copied.stdout}`,
+      );
+    }
   }
   // HID usage: 227 = Left GUI (Cmd), 25 = V.
   const pasted = run(axe, ["key-combo", "--modifiers", "227", "--key", "25", "--udid", sim], {
@@ -858,7 +871,17 @@ async function pairThroughOnboarding(makeSetupCode) {
             await delay(1_000);
             continue;
           }
-          throw error;
+          if (stoppedInput(error)) {
+            if (inputStops >= 12) throw error;
+            recoverFromStop("code field paste");
+            await delay(1_000);
+            continue;
+          }
+          // Unknown clipboard/paste failure: re-read and let the loop re-tap
+          // the field and retry with a fresh code (codeRetypes caps the loop).
+          note(`paste failed with unrecognised error; re-reading: ${String(error?.message ?? error).slice(0, 160)}`);
+          await delay(1_000);
+          continue;
         }
         await delay(800);
         // Verify what the field actually holds before letting Apply run: r14
