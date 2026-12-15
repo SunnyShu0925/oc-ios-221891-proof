@@ -502,6 +502,32 @@ function tapNode(node, fallbackLabel) {
   return fallbackLabel;
 }
 
+// AXe describe-ui exposes a node's frame as AXFrame (a "{{x, y}, {w, h}}"
+// string); some builds also carry a decoded {x, y, width, height} object in
+// `frame`. Normalise either representation to the tap-point centre so the
+// stale-label coordinate fallback can be used when a label tap races a screen
+// change. Returns null when no usable frame is present.
+function frameCenter(node) {
+  const raw = node?.AXFrame ?? node?.frame;
+  let x;
+  let y;
+  let width;
+  let height;
+  if (typeof raw === "string") {
+    const nums = raw.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+    if (nums.length < 4) return null;
+    [x, y, width, height] = nums;
+  } else if (raw && typeof raw === "object") {
+    ({ x, y, width, height } = raw);
+  } else {
+    return null;
+  }
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
+    return null;
+  }
+  return { x: Math.round(x + width / 2), y: Math.round(y + height / 2) };
+}
+
 // Drive the real onboarding flow by observing the screen instead of assuming a
 // fixed order. Every branch is a real app control; nothing here injects pairing
 // state. The loop exists because hosted-simulator HID input is flaky: a tap can
@@ -647,18 +673,16 @@ async function pairThroughOnboarding(makeSetupCode) {
       if (staleTree(error)) {
         const streak = (staleStreaks.get(key) ?? 0) + 1;
         staleStreaks.set(key, streak);
-        // r16: label-matched taps on Connect raced a screen change every ~3s
-        // for 20 minutes without a single HID event landing (gateway.log saw
-        // no connection attempt). After a few stale reads, tap the centre of
-        // the node's frame by coordinates: no label re-match inside AXe, so a
-        // late tree update cannot swallow the tap.
-        const frame = node?.frame;
-        if (streak >= 4 && frame && frame.width > 0 && frame.height > 0) {
-          const x = Math.round(frame.x + frame.width / 2);
-          const y = Math.round(frame.y + frame.height / 2);
-          note(`tap on ${key} stale ${streak}x; coordinate tap at (${x}, ${y})`);
+        // Label-matched taps can race a screen change (r16: 251 stale reads on
+        // Connect in 20 min, gateway.log saw no connection attempt). After a
+        // couple of stale reads, tap the node frame's centre by coordinates so
+        // no AXe label re-match can swallow it. The frame arrives as AXFrame
+        // "{{x, y}, {w, h}}" (or a decoded object) -- use frameCenter for both.
+        const center = frameCenter(node);
+        if (streak >= 2 && center) {
+          note(`tap on ${key} stale ${streak}x; coordinate tap at (${center.x}, ${center.y})`);
           try {
-            axeInput("tap", "-x", String(x), "-y", String(y));
+            axeInput("tap", "-x", String(center.x), "-y", String(center.y));
             note(`coordinate tap on ${key} landed`);
             staleStreaks.delete(key);
             refusedTaps = 0;
@@ -669,6 +693,13 @@ async function pairThroughOnboarding(makeSetupCode) {
             lastTap.delete(key);
             return false;
           }
+        }
+        // If neither label nor coordinate taps can land after many tries, fail
+        // fast with the on-screen labels instead of burning the whole CI step.
+        if (streak >= 12) {
+          throw new Error(
+            `tap on ${key} stayed stale ${streak}x (frame=${JSON.stringify(node?.AXFrame ?? node?.frame ?? null)}); on screen: ${describeUi().map((n) => (n.AXLabel ?? "").trim()).filter(Boolean).slice(0, 40).join(" | ")}`,
+          );
         }
         note(`tap on ${key} raced a screen change; re-reading`);
         lastTap.delete(key);
