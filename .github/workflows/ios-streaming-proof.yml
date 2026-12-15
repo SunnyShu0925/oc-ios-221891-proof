@@ -456,20 +456,25 @@ jobs:
 
       - name: Build workspace runtime
         working-directory: openclaw
-        timeout-minutes: 40
+        timeout-minutes: 25
         run: |
           set -euo pipefail
-          # The CLI entry (scripts/run-node.mjs) builds dist on first use, which is
-          # a cold build. Doing it here keeps that cost out of the 35-minute
-          # scenario-driving budget and out of the driver's per-command spawn
-          # timeout. Use the `runtime` profile, NOT the full `pnpm build`: the
-          # full build's write-unified-entry-dts phase ran >20 min without
-          # finishing on the hosted macOS runner (run 49303782407 timed out at
-          # the old 30-min step cap with tsc still alive). The runtime profile
-          # skips all declaration-only phases but still writes build-stamp and
-          # runtime-postbuild-stamp, so the CLI's lazy qaRuntime rebuild check
-          # (same git head + fresh stamps) stays satisfied.
-          pnpm build:runtime 2>&1 | tee "$RUNNER_TEMP/report/build-all.log" | tail -40
+          # The CLI entry (scripts/run-node.mjs) builds dist on first use. Doing it
+          # here keeps that ~10 min cost out of the 35-minute scenario-driving
+          # budget and out of the driver's per-command spawn timeout.
+          #
+          # Use the exact lane run-node itself spawns: `build-all.mts qaRuntime`
+          # with OPENCLAW_RUN_NODE_SKIP_DTS_BUILD=1 (see scripts/run-node.mts
+          # withDistArtifactOwnership). The plain `pnpm build` lane does NOT skip
+          # tsdown's declaration emit, and on the hosted macOS runner that phase
+          # never converged: run 49303782407 sat in tsdown for 30 min with a live
+          # pid and no output after tsdown-ai (16s) and tsdown-packages (45s) had
+          # both finished. qaRuntime measured 10m on the same image, and it still
+          # writes build-stamp + runtime-postbuild-stamp, so run-node's lazy
+          # rebuild check (same head + fresh stamps) stays satisfied.
+          OPENCLAW_RUN_NODE_SKIP_DTS_BUILD=1 \
+            node --import ./scripts/tsx.mjs scripts/build-all.mts qaRuntime \
+            2>&1 | tee "$RUNNER_TEMP/report/build-all.log" | tail -40
 
       - name: Drive proof scenarios on the simulator
         timeout-minutes: 35
