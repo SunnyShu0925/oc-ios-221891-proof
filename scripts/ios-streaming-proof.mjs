@@ -337,8 +337,20 @@ async function startGateway() {
 }
 
 async function proofState() {
-  const response = await fetch(`http://127.0.0.1:${mockPort}/proof-state`);
-  return response.json();
+  // The local mock server shares the runner with a busy gateway; a localhost
+  // fetch can occasionally drop ("fetch failed") under load. Retry a few times
+  // instead of killing an otherwise healthy scenario run.
+  let lastError;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${mockPort}/proof-state`);
+      return await response.json();
+    } catch (error) {
+      lastError = error;
+      await delay(200);
+    }
+  }
+  throw lastError;
 }
 
 // ------------------------------------------------------------------- simulator
