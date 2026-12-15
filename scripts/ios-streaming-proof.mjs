@@ -118,6 +118,15 @@ const transientAxe = (result) => {
   );
 };
 
+// r20: on a freshly booted hosted simulator AXe can fail before sending any
+// event: "AXe could not establish simulator input. Wait for the simulator to
+// finish booting... Try again...". That text matches transientAxe's /Try
+// again/i, but the HID session cannot come up until the simulator settles, so
+// axeInput's internal retries just burn ~50s per attempt (r19 before: three
+// code-field taps ate the whole 12-min onboarding budget this way). Surface it
+// immediately and let the driver cool down between attempts instead.
+const hidEstablish = /could not establish simulator input/i;
+
 // AXe v2.3 quarantines a device's HID channel after repeated interrupted input,
 // and then refuses every event until the quarantine file is deleted. The error
 // names the exact file, so remove that one and retry instead of dying: on a
@@ -138,6 +147,9 @@ function axeInput(...axeArgs) {
     const result = run(axe, [...axeArgs, "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
     if (result.status === 0) return result;
     last = `${result.stderr || ""}${result.stdout || ""}`;
+    // HID establishment cannot be fixed by an immediate retry; break out so the
+    // caller's longer cooldown applies instead of 5x ~50s of inner retries.
+    if (hidEstablish.test(last)) break;
     if (!transientAxe(result) || attempt === 4) break;
     run(axe, ["describe-ui", "--udid", sim], { timeoutMs: 90_000, allowFailure: true });
     run("sleep", ["2"], { allowFailure: true });
@@ -617,6 +629,10 @@ async function pairThroughOnboarding(makeSetupCode) {
   // branch `continue`s before the deadline check, so without a cap a persistent
   // refusal would loop forever.
   let refusedTaps = 0;
+  // r20: consecutive "could not establish simulator input" failures. The
+  // simulator needs wall-clock time to accept HID sessions, so each failure
+  // gets a 10s cooldown; a long streak means the sim is wedged, so fail fast.
+  let hidStreak = 0;
   const refusedInput = (error) =>
     /input was refused|No input was sent/i.test(String(error?.message ?? error));
   // r17: a tap on the (enabled) Apply button died as "Input stopped. Some input
@@ -704,6 +720,7 @@ async function pairThroughOnboarding(makeSetupCode) {
       note(`tapped ${key} (${target})`);
       refusedTaps = 0;
       inputStops = 0;
+      hidStreak = 0;
       staleStreaks.delete(key);
       return true;
     } catch (error) {
@@ -728,6 +745,7 @@ async function pairThroughOnboarding(makeSetupCode) {
             staleStreaks.delete(key);
             refusedTaps = 0;
             inputStops = 0;
+            hidStreak = 0;
             return true;
           } catch (coordError) {
             note(`coordinate tap on ${key} failed; re-reading: ${String(coordError?.message ?? coordError).slice(0, 120)}`);
@@ -754,6 +772,14 @@ async function pairThroughOnboarding(makeSetupCode) {
       if (stoppedInput(error)) {
         if (inputStops >= 12) throw error;
         recoverFromStop(key);
+        return false;
+      }
+      if (hidEstablish.test(String(error?.message ?? error))) {
+        if (hidStreak >= 8) throw error;
+        hidStreak += 1;
+        note(`tap on ${key} could not establish HID input (streak ${hidStreak}); waiting for simulator input to settle`);
+        run("sleep", ["10"], { allowFailure: true });
+        lastTap.delete(key);
         return false;
       }
       if (!occludedTap(error)) {
@@ -947,6 +973,7 @@ async function pairThroughOnboarding(makeSetupCode) {
         try {
           tapNode(codeField, codeField.AXLabel);
           refusedTaps = 0;
+          hidStreak = 0;
         } catch (error) {
           if (quarantined(error) && unquarantine(error)) {
             await delay(2_000);
@@ -967,6 +994,16 @@ async function pairThroughOnboarding(makeSetupCode) {
             if (inputStops >= 12) throw error;
             recoverFromStop("code field");
             await delay(1_000);
+            continue;
+          }
+          if (hidEstablish.test(String(error?.message ?? error))) {
+            if (hidStreak >= 8) throw error;
+            hidStreak += 1;
+            // No event reached the app, so this was not a real entry attempt:
+            // refund it so the codeRetypes cap only counts paste-stage tries.
+            codeRetypes -= 1;
+            note(`code field tap could not establish HID input (streak ${hidStreak}); cooling down`);
+            await delay(10_000);
             continue;
           }
           if (!occludedTap(error)) {
@@ -1006,6 +1043,14 @@ async function pairThroughOnboarding(makeSetupCode) {
             if (inputStops >= 12) throw error;
             recoverFromStop("code field paste");
             await delay(1_000);
+            continue;
+          }
+          if (hidEstablish.test(String(error?.message ?? error))) {
+            if (hidStreak >= 8) throw error;
+            hidStreak += 1;
+            codeRetypes -= 1;
+            note(`paste could not establish HID input (streak ${hidStreak}); cooling down`);
+            await delay(10_000);
             continue;
           }
           // Unknown clipboard/paste failure: re-read and let the loop re-tap
