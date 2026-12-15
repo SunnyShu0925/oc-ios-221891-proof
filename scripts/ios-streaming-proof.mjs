@@ -103,10 +103,20 @@ const axeRun = (...axeArgs) => run(axe, [...axeArgs, "--udid", sim], { timeoutMs
 // AXe HID input can be interrupted on a slow hosted simulator ("Input stopped",
 // FBSimulatorHIDSessionError.interrupted). AXe's own advice is to re-read the
 // screen and retry, so wrap tap/gesture input with that retry.
-const transientAxe = (result) =>
-  /Input stopped|inputFailed|screen changed|screenChanged|refused|busy|timed out|Try again|inconsistent screen|Nothing accessible is at the matched element|tap point|Scroll the element into view|quarantined/i.test(
-    `${result.stderr || ""}${result.stdout || ""}`,
+const transientAxe = (result) => {
+  const text = `${result.stderr || ""}${result.stdout || ""}`;
+  // A non-zero exit with no output at all usually means the axe process was
+  // killed by a signal (status=null) or timed out on a slow hosted simulator.
+  // Treat that as transient too: re-reading the UI and retrying is the only
+  // recovery, and an empty-error crash killed r14.
+  const emptyOutput = !text.trim() && (result.status === null || result.status !== 0);
+  return (
+    emptyOutput ||
+    /Input stopped|inputFailed|screen changed|screenChanged|refused|busy|timed out|Try again|inconsistent screen|Nothing accessible is at the matched element|tap point|Scroll the element into view|quarantined/i.test(
+      text,
+    )
   );
+};
 
 // AXe v2.3 quarantines a device's HID channel after repeated interrupted input,
 // and then refuses every event until the quarantine file is deleted. The error
@@ -630,7 +640,15 @@ async function pairThroughOnboarding(makeSetupCode) {
         recoverFromStop(key);
         return false;
       }
-      if (!occludedTap(error)) throw error;
+      if (!occludedTap(error)) {
+        // r14: axe tap returned non-zero with empty output (likely a killed
+        // process or a silent timeout). Neither staleTree nor occludedTap
+        // matched, so the old code threw and killed the run. Re-read and let
+        // the state machine retry instead.
+        note(`tap on ${key} failed with unrecognised error; re-reading: ${String(error?.message ?? error).slice(0, 120)}`);
+        lastTap.delete(key);
+        return false;
+      }
       recoverFromOcclusion(key);
       return false;
     }
@@ -813,7 +831,11 @@ async function pairThroughOnboarding(makeSetupCode) {
             await delay(1_000);
             continue;
           }
-          if (!occludedTap(error)) throw error;
+          if (!occludedTap(error)) {
+            note(`code field tap failed with unrecognised error; re-reading: ${String(error?.message ?? error).slice(0, 120)}`);
+            await delay(1_000);
+            continue;
+          }
           recoverFromOcclusion("code field");
           await delay(1_000);
           continue;
